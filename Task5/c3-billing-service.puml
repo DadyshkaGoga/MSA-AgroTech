@@ -1,0 +1,119 @@
+@startuml C3_Billing_Service
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Component.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+title C3. Компонентная диаграмма — Billing Service (SaaS Control Plane)
+
+' ============================================================
+' === Соседние контейнеры (контекст из C2) ===================
+' ============================================================
+ContainerDb_Ext(pg_billing_ledger, "Billing Ledger DB", "PostgreSQL (transactional)", "Иммутабельные часовые агрегаты usage. Источник истины для счетов")
+ContainerDb_Ext(pg_saas, "SaaS Control DB", "PostgreSQL", "Тенанты, тарифы, подписки, договоры")
+Container_Ext(svc_subscription, "Subscription Service", "Go", "State machine подписок")
+Container_Ext(svc_tariff, "Tariff Service", "Go", "Каталог тарифов")
+Container_Ext(svc_payment, "Payment Gateway Adapter", "Go", "Strategy: ЮKassa / СБП / CloudPayments")
+Container_Ext(svc_invoice, "Invoice & EDO Service", "Go", "СФ, акты, Контур.Диадок")
+ContainerQueue_Ext(eventbus, "Event Bus", "Kafka", "billing.invoice_issued, billing.payment_failed события")
+Container_Ext(svc_notify, "Notification Service", "Go", "Уведомления админу тенанта")
+
+' ============================================================
+' === Billing Service — компоненты ===========================
+' ============================================================
+Container_Boundary(billing_svc, "Billing Service") {
+
+  ' --- Triggers ---
+  Component(comp_cron, "Cron Scheduler", "robfig/cron", "Запуск ежемесячного биллинг-рана 1-го числа в 02:00 МСК. Триггерит BillingRun для каждого активного тенанта")
+  Component(comp_ondemand_trigger, "On-Demand Trigger", "Go HTTP handler", "Внеплановые биллинг-раны: смена тарифа, активация/деактивация, ручной запуск из Admin Console")
+
+  ' --- Application layer ---
+  Component(comp_billing_run, "BillingRun UseCase", "Go", "Оркестрация одного запуска: для тенанта Х за период Y → собрать ledger → применить тариф → сформировать invoice")
+  Component(comp_proration, "Proration UseCase", "Go", "Расчёт прорейта при смене тарифа в середине периода (upgrade/downgrade)")
+  Component(comp_credit_apply, "Credit & Discount UseCase", "Go", "Применение скидок, промо-кодов, кредитов с предыдущих периодов")
+
+  ' --- Domain ---
+  Component(comp_invoice_aggregate, "Invoice Aggregate", "Go domain model", "Агрегат счёта: line items, suma, налоги, статус (draft/issued/paid/void)")
+  Component(comp_tax_calc, "Tax Calculator", "Go domain service", "Расчёт НДС 20% (или 0% для exports/Enterprise по договору). Раздельное хранение base + tax")
+  Component(comp_pricing, "Pricing Engine", "Go domain service", "Применение тарифной модели к ledger-данным: per-event, per-device, per-GB. Учёт лимитов и переплат")
+
+  ' --- Adapters: input (Subscription/Tariff data) ---
+  Component(comp_subscription_client, "Subscription Client", "Go (REST)", "Получение текущей подписки тенанта, её статуса, эффективного тарифа")
+  Component(comp_tariff_client, "Tariff Client", "Go (REST)", "Чтение каталога тарифов: pricing rules, лимиты, бесплатные квоты")
+  Component(comp_ledger_repo, "UsageLedger Repository", "Go + sqlx", "Чтение closed hourly aggregates для (tenant_id, period_start, period_end)")
+
+  ' --- Adapters: output ---
+  Component(comp_invoice_repo, "Invoice Repository", "Go + sqlx", "CRUD invoice agg в SaaS Control DB")
+  Component(comp_invoice_handoff, "Invoice Handoff", "Go (REST)", "Передача готового invoice в Invoice & EDO Service для PDF-генерации и отправки в Контур.Диадок")
+  Component(comp_payment_initiator, "Payment Initiator", "Go (REST)", "Запуск charge через Payment Gateway Adapter после issue invoice (для тарифов с auto-pay)")
+  Component(comp_event_publisher, "Event Publisher", "Go", "Публикация billing.invoice_issued, billing.payment_initiated, billing.run_failed в Kafka. Outbox-pattern")
+
+  ' --- Cross-cutting ---
+  Component(comp_idempotency, "Idempotency Guard", "Go", "Ключ: (tenant_id, period_start, period_end). Защита от двойного запуска биллинг-рана")
+  Component(comp_telemetry, "Telemetry & Tracing", "OpenTelemetry SDK", "Span'ы для каждого BillingRun, метрики latency / failures / total_invoiced")
+  Component(comp_audit, "Audit Logger", "Go", "Запись каждого privileged-action: create invoice, void, manual override")
+}
+
+' ============================================================
+' === Связи ==================================================
+' ============================================================
+
+' --- Triggers → UseCases ---
+Rel(comp_cron, comp_billing_run, "Monthly trigger per tenant")
+Rel(comp_ondemand_trigger, comp_billing_run, "Ad-hoc trigger")
+Rel(comp_ondemand_trigger, comp_proration, "Mid-period tariff change")
+
+' --- UseCase orchestration ---
+Rel(comp_billing_run, comp_idempotency, "Check duplicate run")
+Rel(comp_billing_run, comp_subscription_client, "Read current subscription")
+Rel(comp_billing_run, comp_tariff_client, "Read tariff config")
+Rel(comp_billing_run, comp_ledger_repo, "Read usage ledger for period")
+Rel(comp_billing_run, comp_pricing, "Apply pricing rules to usage")
+Rel(comp_billing_run, comp_credit_apply, "Apply discounts & credits")
+Rel(comp_billing_run, comp_tax_calc, "Compute taxes")
+Rel(comp_billing_run, comp_invoice_aggregate, "Build Invoice aggregate")
+Rel(comp_billing_run, comp_invoice_repo, "Persist invoice")
+Rel(comp_billing_run, comp_invoice_handoff, "Hand off to EDO Service")
+Rel(comp_billing_run, comp_payment_initiator, "Trigger auto-charge if applicable")
+Rel(comp_billing_run, comp_event_publisher, "Emit domain events")
+Rel(comp_billing_run, comp_telemetry, "Trace span")
+Rel(comp_billing_run, comp_audit, "Audit trail")
+
+Rel(comp_proration, comp_pricing, "Прорейт за остаток периода")
+Rel(comp_credit_apply, comp_pricing, "Применение discount к line items")
+
+' --- External calls ---
+Rel(comp_subscription_client, svc_subscription, "GET /v1/subscriptions/{tenant_id}", "REST")
+Rel(comp_tariff_client, svc_tariff, "GET /v1/tariffs/{id}", "REST")
+Rel(comp_ledger_repo, pg_billing_ledger, "SELECT closed aggregates", "SQL")
+Rel(comp_invoice_repo, pg_saas, "INSERT/UPDATE invoices", "SQL")
+Rel(comp_invoice_handoff, svc_invoice, "POST /v1/invoices/{id}/issue", "REST")
+Rel(comp_payment_initiator, svc_payment, "POST /v1/payments/charge", "REST")
+Rel(comp_event_publisher, eventbus, "Publish billing events", "Kafka")
+Rel(comp_event_publisher, svc_notify, "Trigger notification (через Kafka)", "Kafka")
+
+' ============================================================
+note right of billing_svc
+  <b>Архитектурные принципы:</b>
+  • Гексагональная архитектура (порты + адаптеры)
+  • Источник истины для счетов — Billing Ledger DB,
+    НЕ ClickHouse (точные значения, ACID)
+  • Idempotency на уровне BillingRun:
+    повторный запуск за тот же период не создаёт дублей
+  • Tax Calculator вынесен как domain service
+    (правила НДС меняются — изменения изолируются)
+  • Outbox-pattern для публикации событий:
+    запись в invoice + publish в Kafka — атомарно
+
+  <b>SLA:</b> ежемесячный run для всех тенантов
+  завершается за 30 минут (включая retry на сбоях
+  внешних сервисов).
+
+  <b>Failure modes:</b>
+  • Subscription Service down → retry 3× с backoff,
+    далее DLQ + alert SaaS-оператору
+  • Payment Gateway down → invoice issued со статусом
+    payment_pending, ручной retry через Admin Console
+  • Ledger недоступна → блокирующая ошибка, run отложен
+end note
+
+@enduml

@@ -1,0 +1,95 @@
+@startuml C2_Isolation_SchemaPerTenant
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+title C2 (фрагмент). Изоляция данных — Вариант 1: Schema-per-Tenant
+
+' === Внешние ===
+Person(user_a, "Пользователь тенанта A", "agroholding-a")
+Person(user_b, "Пользователь тенанта B", "agroholding-b")
+Person(user_c, "Пользователь тенанта C", "agroholding-c")
+
+System_Boundary(saas, "SaaS-платформа (shared)") {
+
+  Container(api_gw, "API Gateway", "Kong / Envoy", "Извлекает tenant_id из JWT, прокидывает в X-Tenant-ID header")
+  Container(idp, "Tenant Identity Provider", "Keycloak (multi-realm)", "Realm на тенанта; tenant_id как claim в access_token")
+
+  Container(tenant_resolver, "Tenant Resolver Middleware", "Go (общая библиотека)", "В каждом сервисе: читает X-Tenant-ID, выставляет search_path на схему tenant_<id>")
+
+  System_Boundary(domain_svc, "Доменные сервисы (tenant-aware)") {
+    Container(svc_animal, "Animal & Herd Service", "Go", "Использует tenant resolver. Все запросы — в схему текущего тенанта")
+    Container(svc_incident, "Incident Service", "Go", "tenant-aware")
+    Container(svc_feeding, "Feeding & Watering Service", "Go", "tenant-aware")
+    Container(svc_other, "...другие доменные сервисы", "Go / Python", "Все используют ту же модель tenant resolver")
+  }
+
+  ContainerDb(pg_cluster, "PostgreSQL Cluster (HA, Patroni)", "Single shared cluster", "Один кластер на всех тенантов. Каждый тенант = отдельная schema. Connection pool через PgBouncer")
+
+  Container(svc_provisioning, "Tenant Provisioning Service", "Go", "При onboarding нового тенанта создаёт схему tenant_<id>, прогоняет миграции, выдаёт квоты")
+  Container(svc_migrator, "Schema Migrator", "Go (Atlas / Flyway)", "Накат миграций на каждую схему при релизе")
+}
+
+' === Логика обращения к данным ===
+
+Rel(user_a, api_gw, "Запрос с JWT (tenant_id=A)", "HTTPS")
+Rel(user_b, api_gw, "Запрос с JWT (tenant_id=B)", "HTTPS")
+Rel(user_c, api_gw, "Запрос с JWT (tenant_id=C)", "HTTPS")
+
+Rel(api_gw, idp, "Валидация JWT, извлечение tenant_id", "OIDC")
+Rel(api_gw, svc_animal, "X-Tenant-ID header")
+Rel(api_gw, svc_incident, "X-Tenant-ID header")
+Rel(api_gw, svc_feeding, "X-Tenant-ID header")
+Rel(api_gw, svc_other, "X-Tenant-ID header")
+
+Rel(svc_animal, tenant_resolver, "Использует middleware")
+Rel(svc_incident, tenant_resolver, "Использует middleware")
+Rel(svc_feeding, tenant_resolver, "Использует middleware")
+Rel(svc_other, tenant_resolver, "Использует middleware")
+
+Rel(tenant_resolver, pg_cluster, "SET search_path TO tenant_<id>; затем SQL", "pgx + PgBouncer")
+
+Rel(svc_provisioning, pg_cluster, "CREATE SCHEMA tenant_<id>; GRANT ...", "pgx (admin role)")
+Rel(svc_provisioning, svc_migrator, "Триггерит накат миграций на новой схеме")
+Rel(svc_migrator, pg_cluster, "Apply migrations per schema", "pgx")
+
+note right of pg_cluster
+  <b>Структура хранения:</b>
+  • postgres_db
+    └── schema: tenant_a (animals, incidents, ...)
+    └── schema: tenant_b (animals, incidents, ...)
+    └── schema: tenant_c (animals, incidents, ...)
+    └── schema: shared (catalogs, tariffs)
+
+  <b>Tenant boundary в SQL:</b>
+  Изоляция через search_path. Также применяется
+  Row-Level Security (RLS) как defense-in-depth:
+
+  ALTER TABLE animals ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY tenant_isolation ON animals
+    USING (tenant_id = current_setting('app.tenant_id'));
+end note
+
+note right of tenant_resolver
+  <b>Defense-in-depth:</b>
+  1. Middleware проверяет JWT.tenant_id
+  2. SET app.tenant_id = '<tenant>' в SESSION
+  3. SET search_path TO tenant_<id>, shared
+  4. RLS на таблицах — последний рубеж
+end note
+
+note bottom of saas
+  <b>Плюсы:</b>
+  • Одна инфраструктура, низкий OPEX (1 кластер)
+  • Простой шарединг ресурсов и пулинга
+  • Быстрый onboarding (CREATE SCHEMA — секунды)
+  • Кросс-тенантная аналитика возможна
+
+  <b>Минусы:</b>
+  • Shared blast radius: проблема в одной схеме может задеть весь кластер (long-running query, connection exhaustion)
+  • Сложно "вырвать" тенанта в отдельный инстанс
+  • При миграциях — apply-ить на ВСЕ схемы
+  • Юридически: shared DB может не подойти для регулируемых отраслей клиента
+end note
+
+@enduml

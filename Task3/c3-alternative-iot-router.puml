@@ -1,0 +1,92 @@
+@startuml C3_Alternative_IoTEventRouter
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Component.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+title C3. Компонентная диаграмма — IoT Event Router (Вариант 2: Buy)
+
+' === Соседние контейнеры из C2 ===
+Container_Ext(iot_stream, "Cloud IoT — Stream Analytics", "Managed", "Поток событий с устройств и edge")
+Container_Ext(iot_core, "Cloud IoT — Core / Hub", "Managed", "Реестр устройств, MQTT broker, OTA")
+ContainerQueue(eventbus, "Message Bus", "RabbitMQ (managed)", "AMQP-шина доменных событий")
+ContainerDb(cache, "Cache", "Managed Redis", "Идемпотентность и dedup")
+Container_Ext(otel, "Managed Observability", "Cloud Monitoring + OTel", "Метрики, трейсы, логи")
+ContainerDb(blob, "Object Storage", "Managed S3", "Schema registry storage / dead letters payloads")
+
+System_Boundary(router, "IoT Event Router (Go, integration / anti-corruption layer)") {
+
+  ' --- Адаптеры входа: provider-specific ---
+  Component(sub_mqtt, "Cloud MQTT Subscriber", "Go (Provider SDK)", "Подписка на топики Cloud IoT Core / Stream Analytics через provider-specific SDK")
+  Component(sub_webhook, "Webhook Receiver", "Go HTTP handler", "Альтернативный канал: HTTP webhook для событий, которые провайдер доставляет push-моделью")
+
+  ' --- Anti-corruption layer ---
+  Component(translator, "Schema Translator", "Go (strategy pattern)", "Преобразует provider-specific сообщения в наши доменные события. См. C4")
+  Component(translator_registry, "Translator Registry", "Go map[ProviderEventType]Translator", "Каталог конкретных translator-ов под типы событий провайдера")
+  Component(schema_registry, "Schema Registry Client", "Go (HTTP client)", "Загрузка и кэширование JSON Schema наших доменных событий")
+  Component(field_mapper, "Field Mapper Util", "Go (JSONPath)", "Утилита для перенаправления полей по конфигу")
+
+  ' --- Routing & Publishing ---
+  Component(routing_engine, "Routing Engine", "Go", "По типу доменного события выбирает целевой exchange / queue в RabbitMQ")
+  Component(amqp_publisher, "AMQP Publisher", "Go (streadway/amqp)", "Публикует переведённые события в RabbitMQ. Confirms, persistent delivery")
+
+  ' --- Обработка ошибок и dedup ---
+  Component(idem_cache, "Idempotency Adapter", "Go (Redis client)", "Проверка по message_id, окно 24h")
+  Component(dlq_handler, "Dead Letter Handler", "Go", "Невалидные / нераспознанные события сохраняются в dead-letter-storage с диагностикой")
+  Component(retry_policy, "Retry Policy", "Go (exponential backoff)", "Стратегия ретраев для transient-ошибок publishing")
+
+  ' --- Cross-cutting ---
+  Component(telemetry, "Telemetry/Tracing", "OpenTelemetry SDK", "Trace propagation, метрики: events_translated_total, translation_errors_total, lag_seconds")
+  Component(health, "Health & Readiness", "Go HTTP handler", "Liveness, readiness probe; следит за состоянием provider-subscribers")
+}
+
+' === Входящие потоки от Cloud IoT ===
+Rel(iot_stream, sub_mqtt, "MQTT subscribe / провайдер-стрим", "Provider SDK")
+Rel(iot_core, sub_mqtt, "Системные события (device-connected, OTA-status)", "Provider SDK")
+Rel(iot_stream, sub_webhook, "HTTP webhook на критичные события", "HTTPS")
+
+' === Subscriber → Idempotency → Translator ===
+Rel(sub_mqtt, idem_cache, "Проверка message_id")
+Rel(sub_webhook, idem_cache, "Проверка message_id")
+Rel(idem_cache, cache, "GET/SET dedup keys", "Redis protocol")
+Rel(sub_mqtt, translator, "Передача провайдер-сообщения")
+Rel(sub_webhook, translator, "Передача провайдер-сообщения")
+
+' === Translator pipeline ===
+Rel(translator, translator_registry, "Lookup по type/topic")
+Rel(translator, schema_registry, "Получение target-схемы")
+Rel(translator, field_mapper, "Маппинг полей")
+Rel(schema_registry, blob, "Загрузка JSON Schema", "S3")
+
+' === Routing & Publishing ===
+Rel(translator, routing_engine, "DomainEvent → routing decision")
+Rel(routing_engine, amqp_publisher, "Публикация в exchange/queue")
+Rel(amqp_publisher, eventbus, "AMQP publish с confirms", "AMQP")
+Rel(amqp_publisher, retry_policy, "Использует политику ретраев")
+
+' === Error handling ===
+Rel(translator, dlq_handler, "На неизвестный type / schema mismatch")
+Rel(amqp_publisher, dlq_handler, "При исчерпании retry")
+Rel(dlq_handler, blob, "Сохранение payload + диагностики", "S3")
+Rel(dlq_handler, eventbus, "Публикация в incidents.dlq для оператора", "AMQP")
+
+' === Telemetry ===
+Rel(telemetry, otel, "OTLP", "gRPC")
+Rel(sub_mqtt, telemetry, "Span enrich")
+Rel(translator, telemetry, "Span enrich")
+Rel(amqp_publisher, telemetry, "Span enrich")
+Rel(dlq_handler, telemetry, "Span enrich")
+
+note right of router
+  <b>Anti-Corruption Layer (DDD):</b>
+  • IoT Event Router изолирует наш домен
+    от модели событий провайдера cloud IoT
+  • Schema Translator + Translator Registry —
+    стратегический паттерн под расширяемость
+    (новый тип события = новый translator,
+    без изменений ядра)
+  • Это контейнер существует ТОЛЬКО в Варианте 2
+  • Идемпотентность + DLQ обеспечивают надёжность
+    на нестабильных провайдер-каналах
+end note
+
+@enduml

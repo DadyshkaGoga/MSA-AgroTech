@@ -1,0 +1,258 @@
+@startuml C4_Main_IncidentAggregate
+title C4. Диаграмма кода — Incident Aggregate (Go, Вариант 1: Build)
+
+skinparam classAttributeIconSize 0
+skinparam linetype ortho
+skinparam backgroundColor #FAFAFA
+skinparam class {
+  BackgroundColor #FFFFFF
+  BorderColor #2C5AA0
+  ArrowColor #2C5AA0
+}
+
+' ============================================================
+' === Aggregate root =========================================
+' ============================================================
+package "domain.incident (aggregate)" <<Frame>> {
+
+  class Incident <<Aggregate Root>> {
+    + id: IncidentID
+    + farmID: FarmID
+    + type: IncidentType
+    + severity: Severity
+    - status: IncidentStatus
+    + openedAt: time.Time
+    + acknowledgedAt: *time.Time
+    + resolvedAt: *time.Time
+    + closedAt: *time.Time
+    + sourceCameraID: *DeviceID
+    + snapshotURI: *string
+    + sla: SLATimeout
+    - timeline: []TimelineEntry
+    - policy: AlertPolicyRef
+    - version: int
+    --
+    + Open(cmd OpenIncidentCmd, policy AlertPolicy): (*Incident, error)
+    + Acknowledge(actor ActorID, at time.Time): error
+    + Escalate(reason string, at time.Time): error
+    + Resolve(actor ActorID, comment string, at time.Time): error
+    + Close(actor ActorID, at time.Time): error
+    + IsSLABreached(now time.Time): bool
+    + DomainEvents(): []DomainEvent
+    --
+    - assertCanTransition(target IncidentStatus): error
+    - emit(event DomainEvent)
+  }
+
+  class TimelineEntry <<Entity in aggregate>> {
+    + at: time.Time
+    + actor: ActorID
+    + action: TimelineAction
+    + comment: *string
+    + previousStatus: IncidentStatus
+    + newStatus: IncidentStatus
+  }
+
+  enum IncidentStatus {
+    NEW
+    ACKNOWLEDGED
+    ESCALATED
+    RESOLVED
+    CLOSED
+  }
+
+  enum IncidentType {
+    FIGHT
+    PIGLET_CRUSH
+    HEALTH_ANOMALY
+    WATER_QUALITY
+    LOW_INVENTORY
+    DEVICE_FAILURE
+  }
+
+  enum Severity {
+    LOW
+    MEDIUM
+    HIGH
+    CRITICAL
+  }
+
+  enum TimelineAction {
+    OPENED
+    ACKNOWLEDGED
+    ESCALATED
+    COMMENTED
+    RESOLVED
+    CLOSED
+  }
+
+  class SLATimeout <<Value Object>> {
+    + ackWithin: time.Duration
+    + resolveWithin: time.Duration
+    + escalateAfter: time.Duration
+  }
+}
+
+' ============================================================
+' === Domain events ==========================================
+' ============================================================
+package "domain.incident.events" <<Frame>> {
+  interface DomainEvent {
+    + EventID(): UUID
+    + AggregateID(): IncidentID
+    + OccurredAt(): time.Time
+    + EventType(): string
+    + SchemaVersion(): int
+  }
+
+  class IncidentOpened {
+    + incidentID, farmID, type, severity
+    + openedAt: time.Time
+    + sourceCameraID: *DeviceID
+  }
+
+  class IncidentAcknowledged {
+    + incidentID, actor
+    + acknowledgedAt: time.Time
+  }
+
+  class IncidentEscalated {
+    + incidentID, reason, escalationLevel: int
+    + escalatedAt: time.Time
+  }
+
+  class IncidentResolved {
+    + incidentID, actor, comment
+    + resolvedAt: time.Time
+  }
+
+  class IncidentClosed {
+    + incidentID, actor
+    + closedAt: time.Time
+  }
+
+  IncidentOpened ..|> DomainEvent
+  IncidentAcknowledged ..|> DomainEvent
+  IncidentEscalated ..|> DomainEvent
+  IncidentResolved ..|> DomainEvent
+  IncidentClosed ..|> DomainEvent
+}
+
+' ============================================================
+' === Domain services & policies =============================
+' ============================================================
+package "domain.alert" <<Frame>> {
+  class AlertPolicy <<Aggregate Root>> {
+    + id: PolicyID
+    + farmScope: FarmScope
+    + match: MatchCriteria
+    + sla: SLATimeout
+    + escalationChain: []EscalationStep
+    --
+    + Resolve(eventType IncidentType, severity Severity): bool
+    + NextEscalation(currentLevel int): *EscalationStep
+  }
+
+  class EscalationStep <<Value Object>> {
+    + level: int
+    + after: time.Duration
+    + channels: []ChannelRef
+    + recipients: []RecipientRef
+  }
+
+  class MatchCriteria <<Value Object>> {
+    + types: []IncidentType
+    + minSeverity: Severity
+  }
+}
+
+package "domain.shared" <<Frame>> {
+  class IncidentID <<Value Object>>
+  class FarmID <<Value Object>>
+  class DeviceID <<Value Object>>
+  class ActorID <<Value Object>>
+  class PolicyID <<Value Object>>
+}
+
+' ============================================================
+' === Application layer (порты) ==============================
+' ============================================================
+package "application.incident" <<Frame>> {
+  interface IncidentRepository <<Port>> {
+    + Save(ctx, *Incident): error
+    + LoadByID(ctx, IncidentID): (*Incident, error)
+    + FindBreachedSLA(ctx, now time.Time): ([]Incident, error)
+  }
+
+  interface AlertPolicyRepository <<Port>> {
+    + LoadApplicable(ctx, FarmID, IncidentType): (*AlertPolicy, error)
+  }
+
+  interface EventPublisher <<Port>> {
+    + Publish(ctx, []DomainEvent): error
+  }
+
+  class OpenIncidentUseCase {
+    - incidents: IncidentRepository
+    - policies: AlertPolicyRepository
+    - publisher: EventPublisher
+    --
+    + Execute(ctx, OpenIncidentCmd): (*Incident, error)
+  }
+
+  class IncidentLifecycleUseCase {
+    - incidents: IncidentRepository
+    - publisher: EventPublisher
+    --
+    + Acknowledge(ctx, IncidentID, ActorID): error
+    + Escalate(ctx, IncidentID, reason): error
+    + Resolve(ctx, IncidentID, ActorID, comment): error
+    + Close(ctx, IncidentID, ActorID): error
+  }
+}
+
+' ============================================================
+' === Связи (composition / use) ==============================
+' ============================================================
+
+Incident "1" *-- "many" TimelineEntry : timeline
+Incident "1" *-- "1" SLATimeout : sla
+Incident --> IncidentStatus : status
+Incident --> IncidentType : type
+Incident --> Severity : severity
+Incident ..> DomainEvent : emits
+TimelineEntry --> TimelineAction : action
+
+AlertPolicy "1" *-- "many" EscalationStep : escalationChain
+AlertPolicy "1" *-- "1" MatchCriteria : match
+AlertPolicy "1" *-- "1" SLATimeout : sla
+
+Incident --> IncidentID
+Incident --> FarmID
+AlertPolicy --> PolicyID
+
+OpenIncidentUseCase ..> Incident : creates
+OpenIncidentUseCase ..> AlertPolicy : reads
+OpenIncidentUseCase ..> IncidentRepository
+OpenIncidentUseCase ..> AlertPolicyRepository
+OpenIncidentUseCase ..> EventPublisher
+IncidentLifecycleUseCase ..> Incident : modifies
+IncidentLifecycleUseCase ..> IncidentRepository
+IncidentLifecycleUseCase ..> EventPublisher
+
+note bottom of Incident
+  <b>Инварианты Incident aggregate:</b>
+  • Переходы статусов: NEW → ACKNOWLEDGED → (ESCALATED)*
+    → RESOLVED → CLOSED. Откат запрещён.
+  • TimelineEntry — append-only.
+  • DomainEvents() возвращает накопленные события и
+    очищает буфер; вызывается репозиторием перед коммитом.
+  • Optimistic locking по полю version (ETag).
+end note
+
+note bottom of AlertPolicy
+  <b>AlertPolicy</b> — отдельный агрегат (отдельный жизненный цикл),
+  Incident ссылается через AlertPolicyRef для слабой связности.
+end note
+
+@enduml

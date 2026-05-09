@@ -1,0 +1,105 @@
+@startuml C2_Isolation_InstancePerTenant
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+title C2 (фрагмент). Изоляция данных — Вариант 3: Instance-per-Tenant (для VIP / enterprise)
+
+' === Внешние ===
+Person(user_vip, "Пользователь VIP-тенанта", "Крупный агрохолдинг с особыми требованиями compliance")
+
+System_Boundary(saas, "SaaS-платформа") {
+
+  Container(api_gw, "API Gateway", "Kong / Envoy", "Tenant-aware routing")
+  Container(idp, "Tenant Identity Provider", "Keycloak (multi-realm)", "Realm для VIP-тенанта")
+
+  Container(tenant_resolver, "Tenant Endpoint Router", "Go", "По tenant_id выбирает instance endpoint и connection string")
+  ContainerDb(pool_registry, "Tenant→Instance Registry", "Postgres / etcd", "tenant_id → host:port + credentials_ref (Vault)")
+  Container(secrets, "Secrets Manager", "HashiCorp Vault", "Хранение учётных данных подключения к instance тенанта")
+
+  System_Boundary(domain_svc, "Доменные сервисы (tenant-aware)") {
+    Container(svc_animal, "Animal & Herd Service", "Go", "Использует Endpoint Router")
+    Container(svc_incident, "Incident Service", "Go", "tenant-aware")
+    Container(svc_other, "...другие доменные сервисы", "Go / Python", "tenant-aware")
+  }
+
+  Container(svc_provisioning, "Tenant Provisioning Service", "Go + Terraform", "Поднимает managed PostgreSQL instance, накатывает миграции, регистрирует endpoint")
+  Container(svc_migrator, "DB Migrator", "Go", "Параллельный rollout миграций на все instances")
+
+  System_Boundary(shared_infra, "Shared infra (общая для всех)") {
+    ContainerDb(db_shared, "Shared DB", "Managed PostgreSQL", "Реестр тенантов, тарифы, биллинг — общая БД (но НЕ доменные данные)")
+  }
+}
+
+' === Изолированные tenant-инстансы ===
+
+System_Boundary(tenant_vip_1, "Tenant VIP-1 environment (изолированный)") {
+  ContainerDb(pg_vip1, "PostgreSQL Instance: VIP-1", "Managed PostgreSQL (HA)", "Полностью отдельный кластер. Свой regional endpoint, свои бэкапы, свой compliance-контур")
+  Container(es_vip1, "Edge Sync Hub: VIP-1", "Go (dedicated)", "Отдельный экземпляр для синхронизации с edge-агентами тенанта")
+}
+
+System_Boundary(tenant_vip_2, "Tenant VIP-2 environment (изолированный)") {
+  ContainerDb(pg_vip2, "PostgreSQL Instance: VIP-2", "Managed PostgreSQL (HA)", "Отдельный кластер")
+  Container(es_vip2, "Edge Sync Hub: VIP-2", "Go (dedicated)", "Отдельный экземпляр")
+}
+
+' === Логика ===
+
+Rel(user_vip, api_gw, "Запрос с JWT (tenant_id=VIP-1)", "HTTPS")
+Rel(api_gw, idp, "Валидация JWT", "OIDC")
+Rel(api_gw, svc_animal, "X-Tenant-ID header")
+Rel(api_gw, svc_incident, "X-Tenant-ID header")
+Rel(api_gw, svc_other, "X-Tenant-ID header")
+
+Rel(svc_animal, tenant_resolver, "Resolve endpoint")
+Rel(svc_incident, tenant_resolver, "Resolve endpoint")
+Rel(svc_other, tenant_resolver, "Resolve endpoint")
+
+Rel(tenant_resolver, pool_registry, "Lookup tenant → instance endpoint")
+Rel(tenant_resolver, secrets, "Получение credentials per tenant", "Vault API")
+
+Rel(tenant_resolver, pg_vip1, "Подключение к VIP-1", "pgx, mTLS")
+Rel(tenant_resolver, pg_vip2, "Подключение к VIP-2", "pgx, mTLS")
+
+Rel(svc_provisioning, db_shared, "Регистрирует тенанта", "SQL")
+Rel(svc_provisioning, pool_registry, "Записывает endpoint", "SQL / etcd")
+Rel(svc_provisioning, secrets, "Кладёт credentials", "Vault API")
+Rel(svc_provisioning, pg_vip1, "Terraform: создание instance", "Cloud SDK")
+Rel(svc_provisioning, pg_vip2, "Terraform: создание instance", "Cloud SDK")
+
+Rel(svc_migrator, pg_vip1, "Apply migrations", "pgx")
+Rel(svc_migrator, pg_vip2, "Apply migrations", "pgx")
+
+Rel(es_vip1, pg_vip1, "Запись событий с edge тенанта VIP-1")
+Rel(es_vip2, pg_vip2, "Запись событий с edge тенанта VIP-2")
+
+note bottom of tenant_vip_1
+  <b>Полная изоляция:</b>
+  • Свой PostgreSQL instance в выбранном клиентом регионе
+  • Свои IAM-права (compliance, audit)
+  • Свой график maintenance / upgrades
+  • Свои quota и SLA
+  • Возможен "BYO cloud" — клиент даёт свой VPC
+end note
+
+note bottom of saas
+  <b>Плюсы:</b>
+  • Максимальная изоляция данных и compliance
+  • Soft-tenants могут потребовать size, не доступный в shared cluster
+  • SLA per tenant, отдельный maintenance window
+  • Подходит для on-premise / private-cloud по требованию клиента
+  • Не страдает от soft-multi-tenancy noisy-neighbor
+
+  <b>Минусы:</b>
+  • OPEX высокий: цена instance × N клиентов
+  • Сложный provisioning (минуты-часы)
+  • Migrations rollout — N раз с координацией версий
+  • Cross-tenant aggregation возможна только через ELT в DWH
+  • Нерационально для small-business тарифов
+
+  <b>Когда применять:</b>
+  • Только для VIP / enterprise / regulated клиентов
+  • Премиум-тариф или on-premise option
+end note
+
+@enduml

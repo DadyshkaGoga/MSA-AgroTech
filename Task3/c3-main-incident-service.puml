@@ -1,0 +1,133 @@
+@startuml C3_Main_IncidentService
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Component.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+title C3. Компонентная диаграмма — Incident Service (Вариант 1: Build)
+
+' === Внешние участники: соседние контейнеры из C2 ===
+Container(api_gw, "API Gateway", "Kong / Envoy", "Маршрутизация HTTPS+JWT")
+ContainerQueue(eventbus, "Event Bus", "Apache Kafka", "Шина доменных событий")
+Container(svc_notify, "Notification Service", "Go", "Шаблоны и каналы оповещений")
+ContainerDb(db_pg, "Operational DB", "PostgreSQL", "Схема incident_*")
+ContainerDb(cache, "Cache", "Redis Cluster", "Идемпотентность, дедуп")
+Container_Ext(otel, "OTel Collector", "OpenTelemetry", "Метрики и трейсы")
+
+System_Boundary(incident_svc, "Incident Service (Go, DDD / Hexagonal layout)") {
+
+  ' --- Адаптеры входа ---
+  Component(rest_ctrl, "REST/gRPC Controller", "Go HTTP/gRPC handlers", "Принимает запросы от API Gateway: открытие, подтверждение, эскалация, закрытие инцидентов")
+  Component(event_consumer, "Event Consumer", "Go (Kafka client)", "Подписан на топики: vision.detection.*, edge.sync.*. Парсит и валидирует входящие сообщения")
+
+  ' --- Прикладной слой (Use Cases) ---
+  Component(uc_open, "OpenIncident UseCase", "Application service", "Создаёт инцидент при детекции драки/задавливания/болезни. Назначает severity, политику алертов")
+  Component(uc_lifecycle, "IncidentLifecycle UseCase", "Application service", "Acknowledge / escalate / resolve / close. Применяет инварианты переходов состояний")
+  Component(uc_policy, "AlertPolicy UseCase", "Application service", "CRUD политик алертов: каналы, пороги, эскалационные цепочки")
+
+  ' --- Доменный слой ---
+  Component(domain_incident, "Incident Aggregate", "Go domain types", "Корень агрегата: Incident, IncidentTimelineEntry, IncidentStatus, IncidentSeverity. Бизнес-инварианты")
+  Component(domain_policy, "AlertPolicy Entity", "Go domain types", "Политика маршрутизации алертов: условия, каналы, эскалация")
+  Component(domain_events, "Domain Events", "Go event types", "IncidentOpened, IncidentAcknowledged, IncidentEscalated, IncidentResolved, IncidentClosed")
+  Component(domain_svc, "Escalation Domain Service", "Go service", "Чистая логика: вычисление следующего шага эскалации по политике и текущему состоянию")
+
+  ' --- Адаптеры выхода ---
+  Component(repo_incident, "Incident Repository", "Go (sqlx/pgx)", "Постоянство Incident aggregate в PostgreSQL. Optimistic locking по версии")
+  Component(repo_policy, "AlertPolicy Repository", "Go (sqlx/pgx)", "Постоянство AlertPolicy")
+  Component(event_publisher, "Event Publisher", "Go (Kafka client + transactional outbox)", "Публикует доменные события в Kafka через outbox-pattern для at-least-once")
+  Component(idem_cache, "Idempotency Adapter", "Go (Redis client)", "Дедупликация входящих команд и событий по message_id")
+
+  ' --- Фоновые воркеры ---
+  Component(sla_timer, "SLA Timer Worker", "Go goroutine + cron", "Каждые N секунд проверяет инциденты с истекающим SLA-таймаутом, инициирует эскалацию через UseCase")
+  Component(outbox_publisher, "Outbox Publisher Worker", "Go goroutine", "Читает outbox-таблицу в Postgres, публикует в Kafka, помечает as_sent. Гарантия at-least-once")
+
+  ' --- Saga / Process Manager (эскалация) ---
+  Component(saga_orchestrator, "Escalation Saga Orchestrator", "Go (process manager pattern)", "Управляет долгоживущими процессами эскалации инцидентов, охватывающими Incident + Notification + AlertPolicy. Хранит state машину в saga_state таблице (Postgres). Реагирует на события: incident.opened → trigger first notification; ack timeout → next escalation step; resolved → cancel pending escalations. Поддерживает компенсирующие действия")
+  Component(saga_state_repo, "Saga State Repository", "Go (sqlx)", "Постоянство saga state: saga_id, incident_id, current_step, next_action_at, retry_count, status. Optimistic locking")
+
+  ' --- Cross-cutting ---
+  Component(telemetry, "Telemetry/Tracing", "OpenTelemetry SDK", "Span context propagation, метрики бизнеса (incidents_per_minute, time_to_ack), структурное логирование")
+}
+
+' === Связи: API Gateway → Controller → UseCases ===
+Rel(api_gw, rest_ctrl, "Запросы по инцидентам и политикам", "HTTPS / gRPC")
+Rel(rest_ctrl, uc_lifecycle, "Команды жизненного цикла")
+Rel(rest_ctrl, uc_policy, "CRUD политик")
+
+' === Event Consumer → UseCase ===
+Rel(eventbus, event_consumer, "vision.detection.*, edge.sync.*", "Kafka")
+Rel(event_consumer, idem_cache, "Проверка идемпотентности")
+Rel(idem_cache, cache, "GET/SET dedup keys", "Redis protocol")
+Rel(event_consumer, uc_open, "Открытие инцидента по событию")
+
+' === Use Cases → Domain ===
+Rel(uc_open, domain_incident, "Создание агрегата")
+Rel(uc_open, domain_policy, "Получение применимой политики")
+Rel(uc_lifecycle, domain_incident, "Применение команд: ack/escalate/resolve")
+Rel(uc_lifecycle, domain_svc, "Расчёт next-escalation")
+Rel(uc_policy, domain_policy, "Изменение политики")
+
+' === Domain → Domain Events ===
+Rel(domain_incident, domain_events, "Эмитит события")
+Rel(domain_svc, domain_events, "Эмитит escalation event")
+
+' === UseCases → Repositories + Event Publisher ===
+Rel(uc_open, repo_incident, "Save")
+Rel(uc_open, event_publisher, "Запись в outbox (в одной транзакции с repo)")
+Rel(uc_lifecycle, repo_incident, "Load + Save")
+Rel(uc_lifecycle, event_publisher, "Запись в outbox")
+Rel(uc_policy, repo_policy, "Save")
+
+' === Repositories → Postgres ===
+Rel(repo_incident, db_pg, "SQL", "pgx")
+Rel(repo_policy, db_pg, "SQL", "pgx")
+Rel(event_publisher, db_pg, "INSERT into outbox", "pgx")
+
+' === Outbox publisher worker → Kafka ===
+Rel(outbox_publisher, db_pg, "SELECT unsent + UPDATE sent")
+Rel(outbox_publisher, eventbus, "PUBLISH events", "Kafka")
+
+' === SLA Timer ===
+Rel(sla_timer, repo_incident, "Поиск инцидентов с истёкшим SLA")
+Rel(sla_timer, saga_orchestrator, "Уведомляет о SLA timeout, переход к следующему шагу эскалации")
+
+' === Saga / Process Manager ===
+Rel(domain_events, saga_orchestrator, "Триггеры saga: IncidentOpened / Acknowledged / Resolved / Closed")
+Rel(saga_orchestrator, saga_state_repo, "Сохранение/загрузка состояния")
+Rel(saga_state_repo, db_pg, "saga_state table CRUD", "pgx")
+Rel(saga_orchestrator, repo_policy, "Чтение AlertPolicy для escalation chain")
+Rel(saga_orchestrator, event_publisher, "Эмитит escalation.step_triggered, notification.requested")
+Rel(saga_orchestrator, uc_lifecycle, "Команды: escalate (по timeout), close (по resolved)")
+
+' === Notification: подписка на исходящие события ===
+Rel(eventbus, svc_notify, "Подписка на incident.* / notification.requested события", "Kafka")
+
+' === Telemetry ===
+Rel(telemetry, otel, "OTLP traces & metrics", "gRPC")
+Rel(rest_ctrl, telemetry, "Span enrich")
+Rel(uc_open, telemetry, "Span enrich")
+Rel(uc_lifecycle, telemetry, "Span enrich")
+Rel(event_consumer, telemetry, "Span enrich")
+
+note right of incident_svc
+  <b>Гексагональная архитектура:</b>
+  • Адаптеры (REST/gRPC, Event Consumer) — слой портов
+  • UseCases — application layer
+  • Domain — чистая бизнес-логика без зависимостей от инфраструктуры
+  • Repositories + Event Publisher — выходные адаптеры
+  • Outbox-pattern гарантирует at-least-once
+    публикацию доменных событий в Kafka
+  • SLA Timer обеспечивает NFR-02 (≤5 с от события до оповещения)
+
+  <b>Escalation Saga (Process Manager pattern):</b>
+  • Долгоживущий процесс эскалации:
+    incident.opened → notify on-call duty (5 min) →
+    notify ops manager (10 min) → notify vet (15 min)
+  • State persisted в saga_state таблице
+  • Cancel pending escalations при resolve/close
+  • Компенсирующие действия при отмене
+    (например, "уведомление вам было отправлено по ошибке")
+  • Изолирует bus.логику эскалации от Incident aggregate
+    (агрегат не знает про каналы оповещений и таймеры)
+end note
+
+@enduml

@@ -1,0 +1,197 @@
+@startuml C2_Alternative_PigFarm_ManagedCloudIoT
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+title C2. Контейнерная диаграмма — Платформа мониторинга свиноферм (Вариант 2: Buy, managed cloud IoT)
+
+' ============================================================
+' === Пользователи и внешние системы =========================
+' ============================================================
+
+Person(operator, "Оператор мониторинга", "Веб-портал")
+Person(duty, "Дежурный смены", "Мобильное приложение")
+Person(vet, "Ветеринар", "Мобильное приложение")
+Person(ops, "IoT-инженер", "Управляет устройствами через провайдера")
+Person(admin, "Администратор", "Управление ролями")
+Person_Ext(integrator, "Внешние интеграторы", "Публичный API")
+
+System_Ext(cameras, "IP-камеры", "RTSP/ONVIF — подключаются к managed edge runtime провайдера")
+System_Ext(iot, "IoT-устройства фермы", "Кормушки, поилки, фильтры — через managed-адаптеры")
+System_Ext(corp_sso, "Корпоративный SSO", "OIDC federation")
+System_Ext(sms_gw, "SMS-шлюз", "HTTP API")
+System_Ext(push_gw, "Push-сервис", "FCM / APNs")
+System_Ext(email_gw, "SMTP", "Транзакционные email")
+System_Ext(bi_ext, "Внешние BI / Grafana", "Подписка на метрики")
+System_Ext(erp_ext, "ERP клиента", "Корпоративные системы")
+System_Ext(backup_link, "Backup Connectivity", "GSM/LTE-модем, спутниковый канал — резерв при нестабильном WiFi (R-01). В этом варианте canал используется только провайдерским edge-runtime для control-plane reconnect")
+
+' ============================================================
+' === Managed Cloud IoT (внешняя платформа провайдера) =======
+' === Yandex IoT Core / AWS IoT Greengrass / Azure IoT Edge ==
+' ============================================================
+
+System_Boundary(cloud_iot, "Managed Cloud IoT Platform (внешний провайдер)") {
+  Container_Ext(iot_core, "IoT Core / Hub", "Managed", "Реестр устройств, провижининг, mTLS, OTA, MQTT-брокер на стороне облака")
+  Container_Ext(iot_stream, "Stream Analytics", "Managed", "Обработка потоков телеметрии, фильтрация, маршрутизация")
+  Container_Ext(iot_ml, "Edge ML Runtime", "Managed", "Развёртывание и инференс ML-моделей на edge через провайдера")
+  Container_Ext(iot_devsec, "Device Defender", "Managed", "Безопасность и аудит устройств")
+}
+
+System_Boundary(provider_edge, "Edge runtime (управляется провайдером)") {
+  Container_Ext(greengrass, "Greengrass / IoT Edge Core", "Managed runtime", "Контейнерный edge-runtime провайдера, локальный MQTT")
+  Container_Ext(custom_lambda, "Custom Functions", "Lambda / Edge components (наши)", "Наша бизнес-логика, упакованная в формат провайдера")
+  Container_Ext(provider_cv, "Edge ML Inference", "Provider runtime", "Инференс CV-моделей, пред-обученных или загруженных нами")
+}
+
+' ============================================================
+' === Наша платформа (тонкая бизнес-логика в managed-облаке) =
+' ============================================================
+
+System_Boundary(center, "Платформа (тонкая бизнес-логика, managed Kubernetes / cloud functions)") {
+
+  Container(web_portal, "Веб-портал", "React + TypeScript, SPA / hosted на cloud CDN", "Оператор, инженер, администратор")
+  Container(mobile_app, "Мобильное приложение", "Flutter / React Native", "Дежурный, ветеринар")
+  Container(api_gw, "API Gateway", "Managed API Gateway провайдера", "Ingress, rate-limit, JWT")
+  Container(idp, "Identity Provider", "Keycloak (или managed IAM провайдера)", "OIDC, RBAC, federation")
+
+  ContainerQueue(eventbus, "Message Bus", "RabbitMQ (managed)", "Шина доменных событий. AMQP, очереди по доменам, exchange-based routing.\n<b>Migration trigger:</b> переход на Kafka при farms > 50 ИЛИ events/sec > 5000 ИЛИ потребности в log-replay для новых сервисов")
+
+  System_Boundary(domain_svc, "Доменные сервисы") {
+    Container(svc_animal, "Animal & Herd Service", "Go", "Карточки животных, перемещения")
+    Container(svc_incident, "Incident Service", "Go", "Жизненный цикл инцидентов и политика алертов")
+    Container(svc_feeding, "Feeding & Watering Service", "Go", "Регламенты, формирует команды для cloud_iot")
+    Container(svc_water, "Water Treatment Service", "Go", "Мониторинг фильтрации")
+    Container(svc_census, "Livestock Census Service", "Go", "Пересчёт поголовья")
+    Container(svc_inventory, "Inventory & Demand Service", "Python", "Запасы и прогнозирование")
+    Container(svc_vision_cfg, "Vision Config Service", "Python", "Конфигурация и обновление моделей в Edge ML Runtime провайдера")
+  }
+
+  System_Boundary(support_svc, "Поддерживающие сервисы") {
+    Container(svc_notify, "Notification Service", "Go", "Шаблоны и каналы оповещений")
+    Container(svc_iot_router, "IoT Event Router", "Go", "Подписка на потоки cloud_iot, маршрутизация в RabbitMQ")
+    Container(svc_report, "Reporting Service", "Python", "Сводные отчёты")
+    Container(svc_metrics, "Metrics & Observability", "OpenTelemetry Collector", "Сбор метрик и трейсов")
+  }
+
+  System_Boundary(storage, "Хранилища (managed)") {
+    ContainerDb(db_pg, "Operational DB", "Managed PostgreSQL", "OLTP, схема на сервис. Outbox для at-least-once публикации в RabbitMQ")
+    ContainerDb(blob, "Object Storage", "Managed S3-compatible", "Видеофрагменты, отчёты")
+    ContainerDb(cache, "Cache", "Managed Redis", "Кэш и rate-limit")
+    ContainerDb(idem_store, "Idempotency Store", "Managed Redis (отдельный namespace)", "Дедупликация webhook-вызовов от cloud_iot, дедуп уведомлений. Ключ: provider_message_id + tenant. TTL 24h")
+    ContainerDb(prom, "Metrics TSDB", "Managed Prometheus / Cloud Monitoring", "Долгое хранение метрик")
+  }
+
+  ' --- Платформенные сервисы (cross-cutting) ---
+  System_Boundary(platform_svc, "Платформенные сервисы") {
+    Container(svc_secrets, "Secrets Manager", "Managed KMS / Vault (managed)", "Жизненный цикл секретов: API-ключи провайдера cloud IoT, JWT-ключи, ключи интеграций. Ротация через cloud control-plane. Mtls-сертификаты edge — управляются провайдером в его Device Registry")
+    Container(svc_config, "Configuration Service", "Managed App Config / Consul", "Feature flags, env-конфиги")
+  }
+}
+
+' ============================================================
+' === Связи: пользователи ====================================
+' ============================================================
+Rel(operator, web_portal, "Использует", "HTTPS")
+Rel(admin, web_portal, "Управляет ролями", "HTTPS")
+Rel(ops, web_portal, "Управление устройствами (через провайдер)", "HTTPS")
+Rel(duty, mobile_app, "Получает алерты", "HTTPS")
+Rel(vet, mobile_app, "Карточки животных", "HTTPS")
+Rel(integrator, api_gw, "Публичный API", "REST, HTTPS")
+
+Rel(web_portal, api_gw, "API-вызовы", "HTTPS, JWT")
+Rel(mobile_app, api_gw, "API-вызовы", "HTTPS, JWT")
+Rel(api_gw, idp, "Валидация токенов", "OIDC")
+Rel(idp, corp_sso, "Federation", "OIDC")
+
+' === API Gateway → доменные сервисы ===
+Rel(api_gw, svc_animal, "REST")
+Rel(api_gw, svc_incident, "REST")
+Rel(api_gw, svc_feeding, "REST")
+Rel(api_gw, svc_water, "REST")
+Rel(api_gw, svc_census, "REST")
+Rel(api_gw, svc_inventory, "REST")
+Rel(api_gw, svc_vision_cfg, "REST")
+Rel(api_gw, svc_report, "REST")
+
+' === Сервисы ↔ хранилища ===
+Rel(svc_animal, db_pg, "CRUD", "SQL")
+Rel(svc_incident, db_pg, "CRUD", "SQL")
+Rel(svc_feeding, db_pg, "CRUD", "SQL")
+Rel(svc_water, db_pg, "CRUD", "SQL")
+Rel(svc_census, db_pg, "CRUD", "SQL")
+Rel(svc_inventory, db_pg, "CRUD + ML features", "SQL")
+Rel(svc_vision_cfg, db_pg, "Метаданные моделей", "SQL")
+Rel(svc_vision_cfg, blob, "Загрузка артефактов моделей", "S3")
+Rel(svc_report, db_pg, "Сводные запросы", "SQL")
+Rel(api_gw, cache, "Rate-limit, session", "Redis protocol")
+
+' === Eventing (RabbitMQ) ===
+Rel(svc_iot_router, eventbus, "Публикует события из cloud_iot", "AMQP")
+Rel(eventbus, svc_incident, "Подписка на детекции", "AMQP")
+Rel(eventbus, svc_animal, "Подписка на счётные события", "AMQP")
+Rel(eventbus, svc_water, "Подписка на телеметрию воды", "AMQP")
+Rel(eventbus, svc_inventory, "Подписка на расход", "AMQP")
+Rel(svc_feeding, eventbus, "Публикует команды кормления", "AMQP")
+Rel(svc_incident, eventbus, "События для оповещения", "AMQP")
+Rel(eventbus, svc_notify, "Подписка на алерты", "AMQP")
+
+' === Notification ===
+Rel(svc_notify, sms_gw, "SMS", "HTTPS")
+Rel(svc_notify, push_gw, "Push", "HTTPS")
+Rel(svc_notify, email_gw, "Email", "SMTP")
+
+' === Интеграция с managed cloud IoT ===
+Rel(svc_iot_router, iot_stream, "Подписка на потоки телеметрии и событий", "Provider SDK / Webhook / MQTT bridge")
+Rel(svc_feeding, iot_core, "Команды устройствам", "Provider SDK / MQTT")
+Rel(svc_vision_cfg, iot_ml, "Деплой и обновление CV-моделей на edge", "Provider SDK")
+Rel(iot_core, greengrass, "Provisioning, конфигурация, OTA", "Provider control plane")
+Rel(iot_stream, iot_core, "Подписка на топики устройств", "Provider internal")
+
+' === Edge runtime провайдера ===
+Rel(cameras, greengrass, "Видеопоток (через managed-адаптер провайдера)", "RTSP/ONVIF")
+Rel(iot, greengrass, "Телеметрия и команды", "MQTT/Modbus")
+Rel(greengrass, provider_cv, "Кадры на инференс", "Internal")
+Rel(provider_cv, iot_core, "События детекции", "MQTT")
+Rel(custom_lambda, iot_core, "Наши бизнес-события", "MQTT")
+Rel(greengrass, custom_lambda, "Локальный вызов наших функций", "Provider local API")
+Rel(greengrass, backup_link, "Резервный канал к control plane провайдера", "GSM/LTE/Sat")
+
+' === Idempotency / Secrets / Config wiring ===
+Rel(svc_iot_router, idem_store, "Дедупликация повторных webhook/MQTT", "Redis")
+Rel(svc_notify, idem_store, "Дедупликация уведомлений", "Redis")
+Rel(svc_iot_router, svc_secrets, "API-ключи провайдера cloud IoT", "HTTPS")
+Rel(svc_feeding, svc_secrets, "Ключи доступа к IoT Core", "HTTPS")
+Rel(api_gw, svc_secrets, "TLS-сертификаты, JWT-secrets", "HTTPS")
+Rel(svc_animal, svc_config, "Feature flags", "HTTP")
+Rel(svc_incident, svc_config, "Feature flags, SLA-пороги", "HTTP")
+
+' === Observability ===
+Rel(svc_metrics, prom, "Запись метрик", "OTLP / remote_write")
+Rel(prom, bi_ext, "Federation", "PromQL")
+Rel(svc_report, erp_ext, "Сводные данные", "REST API")
+
+' ============================================================
+' === Подпись особенностей варианта ==========================
+' ============================================================
+note right of center
+  <b>Вариант 2 — Buy (managed cloud IoT):</b>
+  • Edge runtime, OTA, провижининг — у провайдера
+  • RabbitMQ вместо Kafka: меньше нагрузка
+    в центре (тяжёлые потоки идут через cloud_iot).
+    <b>Migration trigger:</b> >50 ферм / 5K events/sec
+  • Idempotency Store — для webhook-дедупликации
+    (managed cloud IoT гарантирует at-least-once)
+  • Vault — только для наших ключей; mTLS edge —
+    у провайдера в Device Registry
+  • <b>R-01 (offline):</b> принципиально ограничено
+    политикой провайдерского edge runtime
+    (требует периодической связи с control plane).
+    Требует PoC на 24/48ч офлайна перед утверждением.
+  • Меньше своих сервисов: нет Edge Sync Hub,
+    нет Device Provisioning (всё у провайдера)
+  • Свой код в Edge: только custom Lambda/components
+  • Vendor lock-in на провайдер cloud IoT
+end note
+
+@enduml

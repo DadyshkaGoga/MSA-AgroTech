@@ -1,0 +1,102 @@
+@startuml C2_Isolation_DatabasePerTenant
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+title C2 (фрагмент). Изоляция данных — Вариант 2: Database-per-Tenant
+
+' === Внешние ===
+Person(user_a, "Пользователь тенанта A", "agroholding-a")
+Person(user_b, "Пользователь тенанта B", "agroholding-b")
+Person(user_c, "Пользователь тенанта C", "agroholding-c")
+
+System_Boundary(saas, "SaaS-платформа") {
+
+  Container(api_gw, "API Gateway", "Kong / Envoy", "Извлекает tenant_id из JWT")
+  Container(idp, "Tenant Identity Provider", "Keycloak (multi-realm)", "Realm на тенанта")
+
+  Container(tenant_resolver, "Tenant Connection Router", "Go (общая библиотека)", "Выбирает connection pool по tenant_id из карты tenant→DB")
+  ContainerDb(pool_registry, "Tenant→DB Routing Table", "Postgres / etcd", "Карта соответствия tenant_id ↔ имя БД и connection string")
+
+  System_Boundary(domain_svc, "Доменные сервисы (tenant-aware)") {
+    Container(svc_animal, "Animal & Herd Service", "Go", "Использует Connection Router")
+    Container(svc_incident, "Incident Service", "Go", "tenant-aware")
+    Container(svc_feeding, "Feeding & Watering Service", "Go", "tenant-aware")
+    Container(svc_other, "...другие доменные сервисы", "Go / Python", "tenant-aware")
+  }
+
+  System_Boundary(pg_instance, "PostgreSQL Cluster (HA, shared instance)") {
+    ContainerDb(db_a, "Database: tenant_a", "PostgreSQL DB", "Все таблицы животных, инцидентов и т.д. для тенанта A")
+    ContainerDb(db_b, "Database: tenant_b", "PostgreSQL DB", "Все таблицы для тенанта B")
+    ContainerDb(db_c, "Database: tenant_c", "PostgreSQL DB", "Все таблицы для тенанта C")
+    ContainerDb(db_shared, "Database: shared", "PostgreSQL DB", "Каталоги, тарифы, реестр тенантов")
+  }
+
+  Container(svc_provisioning, "Tenant Provisioning Service", "Go", "При onboarding: CREATE DATABASE tenant_<id>, инициализация ролей, накат миграций, регистрация в Routing Table")
+  Container(svc_migrator, "DB Migrator", "Go (Atlas / Flyway)", "Накат миграций на каждую БД при релизе. Параллельный rollout")
+  Container(svc_backup, "Per-tenant Backup Service", "Go + pg_dump", "Per-tenant бэкапы: pg_dump на уровне БД, восстановление точечно")
+}
+
+' === Логика обращения к данным ===
+
+Rel(user_a, api_gw, "Запрос с JWT (tenant_id=A)", "HTTPS")
+Rel(user_b, api_gw, "Запрос с JWT (tenant_id=B)", "HTTPS")
+Rel(user_c, api_gw, "Запрос с JWT (tenant_id=C)", "HTTPS")
+
+Rel(api_gw, idp, "Валидация JWT, извлечение tenant_id", "OIDC")
+Rel(api_gw, svc_animal, "X-Tenant-ID header")
+Rel(api_gw, svc_incident, "X-Tenant-ID header")
+Rel(api_gw, svc_feeding, "X-Tenant-ID header")
+Rel(api_gw, svc_other, "X-Tenant-ID header")
+
+Rel(svc_animal, tenant_resolver, "Resolve connection")
+Rel(svc_incident, tenant_resolver, "Resolve connection")
+Rel(svc_feeding, tenant_resolver, "Resolve connection")
+Rel(svc_other, tenant_resolver, "Resolve connection")
+
+Rel(tenant_resolver, pool_registry, "Lookup tenant_id → DB", "SQL / etcd watch (cached)")
+
+Rel(tenant_resolver, db_a, "Connection pool для tenant_a", "pgx")
+Rel(tenant_resolver, db_b, "Connection pool для tenant_b", "pgx")
+Rel(tenant_resolver, db_c, "Connection pool для tenant_c", "pgx")
+
+Rel(svc_provisioning, db_shared, "Регистрирует тенанта", "SQL")
+Rel(svc_provisioning, pool_registry, "Записывает routing", "SQL / etcd")
+Rel(svc_provisioning, svc_migrator, "Триггер migration на новой БД")
+Rel(svc_migrator, db_a, "Apply migrations", "pgx")
+Rel(svc_migrator, db_b, "Apply migrations", "pgx")
+Rel(svc_migrator, db_c, "Apply migrations", "pgx")
+
+Rel(svc_backup, db_a, "pg_dump", "Postgres protocol")
+Rel(svc_backup, db_b, "pg_dump", "Postgres protocol")
+Rel(svc_backup, db_c, "pg_dump", "Postgres protocol")
+
+note right of pg_instance
+  <b>Структура хранения:</b>
+  • PostgreSQL Cluster (HA)
+    └── DB: tenant_a (animals, incidents, ...)
+    └── DB: tenant_b (animals, incidents, ...)
+    └── DB: tenant_c (animals, incidents, ...)
+    └── DB: shared (catalogs, tenants registry)
+
+  <b>Изоляция:</b>
+  • Уровень БД — собственные роли, права, размер
+  • CONNECT-уровень: тенант не может перейти в чужую БД
+  • Per-tenant restore из pg_dump
+end note
+
+note bottom of saas
+  <b>Плюсы:</b>
+  • Сильная изоляция — на уровне Postgres database
+  • Per-tenant backup / restore / size accounting
+  • Легче перенести крупного клиента в отдельный кластер
+  • Меньше риск shared blast radius (отдельные роли)
+
+  <b>Минусы:</b>
+  • Соединений больше: max_connections × N тенантов (нужен PgBouncer per DB)
+  • Migrations apply N раз — дольше rollout
+  • Кросс-тенантная аналитика — через DWH/CDC, не через JOIN
+  • OPEX выше, чем в schema-варианте, но ниже instance-варианта
+end note
+
+@enduml

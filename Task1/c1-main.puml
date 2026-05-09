@@ -1,0 +1,63 @@
+@startuml C1_Main_PigFarm_Monitoring_OwnPlatform
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml
+
+LAYOUT_WITH_LEGEND()
+title C1. Контекст системы — Платформа мониторинга свиноферм (основное решение: своя гибридная платформа)
+
+' === Действующие лица ===
+Person(operator, "Оператор мониторинга", "Центральный пост. Получает алерты, ведёт реестр инцидентов. UC-01,02,04,05,07")
+Person(duty, "Дежурный смены на ферме", "Реагирует на локальные оповещения, может работать без интернета. UC-01,02,03,05,07, R-01")
+Person(vet, "Ветеринар / зоотехник", "Оценивает состояние животных, ставит диагнозы по карточкам. UC-04")
+Person(ops, "IoT-инженер эксплуатации", "Подключает камеры и IoT-устройства разных производителей. UC-08")
+Person(admin, "Системный администратор", "Управляет ролями и доступом. UC-13, U-01")
+Person_Ext(integrator, "Внешние интеграторы / разработчики", "Используют публичный API для веб- и мобильных приложений. UC-14, F-08")
+
+' === Целевая система (один блок на C1) ===
+System(platform, "Платформа мониторинга свиноферм", "Гибридная архитектура: центральный сервер + edge-агенты на фермах.\nВидеоаналитика на edge (мс), синхронизация с центром ≤10 мин (C-01),\nавтономная работа без интернета (R-01), 99,95% uptime")
+
+' === Внешние системы (источники данных и каналы взаимодействия) ===
+System_Ext(cameras, "IP-камеры на фермах", "Hikvision / Axis / Dahua и др.\nПротоколы: RTSP, ONVIF.\nF-01,02,04,06; P-01")
+System_Ext(iot_feed, "Кормушки и поилки (IoT)", "Разные производители.\nПротоколы: Modbus, MQTT, OPC UA.\nF-03")
+System_Ext(iot_water, "Системы фильтрации воды", "Датчики качества/расхода воды.\nMQTT / Modbus.\nF-05")
+System_Ext(iot_scale, "Весовое и счётное оборудование", "Автоматический пересчёт поголовья.\nMQTT / RS-485.\nF-06")
+
+System_Ext(idp, "Identity Provider", "Keycloak / корпоративный SSO.\nOIDC, OAuth2.\nU-01")
+System_Ext(notify, "Каналы оповещения", "SMS-шлюз, Push (FCM/APNs), Email,\nлокальная звуковая сигнализация на ферме.\nR-01, F-01, F-02")
+System_Ext(observability, "Внешние BI / Observability", "Prometheus, Grafana,\nкорпоративная аналитическая платформа.\nS-01, S-02")
+System_Ext(erp, "ERP / учёт стада клиента", "Корпоративные системы заказчика.\nИнтеграция через REST API.\nF-08")
+System_Ext(backup_link, "Backup Connectivity", "GSM/LTE-модем, спутниковый канал (Iridium/Starlink).\nРезервный канал связи edge-агента ↔ центр\nпри нестабильном WiFi на ферме.\nR-01, NFR-05")
+System_Ext(ml_partner, "Партнёр-поставщик ML-моделей", "Готовые CV-модели для детекции драк,\nзадавливания, состояния животных.\nЗагружаются в Edge ML Runtime.\nF-01, F-02, F-04")
+
+' === Связи: пользователи → платформа ===
+Rel(operator, platform, "Мониторит инциденты, ведёт реестр", "Веб-портал, HTTPS")
+Rel(duty, platform, "Реагирует на алерты, управляет IoT локально", "Мобильное приложение / локальный UI агента")
+Rel(vet, platform, "Просматривает карточки животных, ставит диагнозы", "Мобильное приложение, HTTPS")
+Rel(ops, platform, "Регистрирует камеры/устройства, настраивает протоколы", "Веб-портал, HTTPS")
+Rel(admin, platform, "Управляет ролями, политиками доступа", "Веб-портал, HTTPS")
+Rel(integrator, platform, "Интегрируется через публичный API", "REST / gRPC, HTTPS")
+
+' === Связи: платформа ↔ внешние системы ===
+Rel(cameras, platform, "Видеопоток для аналитики реального времени", "RTSP / ONVIF")
+Rel(iot_feed, platform, "Телеметрия + приём команд кормления", "MQTT / Modbus / OPC UA")
+Rel_R(platform, iot_feed, "Команды управления", "MQTT / Modbus")
+Rel(iot_water, platform, "Показатели качества воды", "MQTT / Modbus")
+Rel(iot_scale, platform, "Счётчики и весовые данные", "MQTT / RS-485")
+
+Rel(platform, idp, "Аутентификация / авторизация пользователей и сервисов", "OIDC / OAuth2")
+Rel(platform, notify, "Отправляет алерты дежурным и операторам", "SMS / Push / Email / GPIO-реле")
+Rel(platform, observability, "Публикует базовые и кастомные метрики", "Prometheus exposition / OpenTelemetry")
+Rel(platform, erp, "Передаёт сводные показатели и события", "REST API (HTTPS)")
+Rel(platform, backup_link, "Резервный канал при отказе WiFi: edge↔центр", "GSM / LTE / Sat (TCP/TLS)")
+Rel(ml_partner, platform, "Поставка готовых ML-моделей (CV)", "S3 upload / signed model registry")
+
+' === Подпись особенности основного решения ===
+note right of platform
+  <b>Граница системы (Build):</b>
+  • Центральный сервер — наша разработка (open-source стек)
+  • Edge-агенты на каждой ферме — наша сборка
+  • Видеоаналитика на edge → отклик в мс (P-01)
+  • Локальная БД на агенте → работа без интернета (R-01)
+  • Синхронизация с центром ≤ 10 мин (C-01)
+end note
+
+@enduml

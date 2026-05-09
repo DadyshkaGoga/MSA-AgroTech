@@ -1,0 +1,154 @@
+@startuml C2_IntegrationExample_AgroHoldingX
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+title C2. Пример интеграции — Агрохолдинг X (текущая компания) как клиент SaaS
+
+' ============================================================
+' === Стороны: SaaS (наш) и Tenant: Агрохолдинг X ============
+' ============================================================
+
+' --- Пользователи Агрохолдинга X ---
+Person(x_admin, "Админ Агрохолдинга X", "Управляет аккаунтом, добавляет фермы и пользователей")
+Person(x_operator, "Оператор Агрохолдинга X", "Мониторит инциденты на 12 фермах")
+Person(x_duty, "Дежурные смен", "На каждой ферме")
+Person(x_vet, "Ветеринары", "Ставят диагнозы")
+Person(x_dev, "DevOps Агрохолдинга X", "Интегрирует системы X с SaaS API")
+
+' ============================================================
+' === Стороны: внутренние системы Агрохолдинга X =============
+' ============================================================
+
+System_Boundary(agrox, "Агрохолдинг X (контур клиента)") {
+
+  ' --- Фермы ---
+  Container(x_farm1, "Edge-агент: Ферма 1", "k3s + наш edge-стек", "12 камер, 50 IoT-устройств. Локальная CV, локальные оповещения")
+  Container(x_farm2, "Edge-агент: Ферма 2", "k3s + наш edge-стек", "10 камер, 40 IoT")
+  Container(x_farmN, "Edge-агент: Фермы 3..12", "k3s + наш edge-стек", "Аналогично")
+
+  ' --- Корпоративные системы X ---
+  Container(x_keycloak, "Keycloak Агрохолдинга X", "Корпоративный IdP", "Учётки сотрудников. Federation с SaaS")
+  Container(x_erp, "1С:Предприятие X", "1С", "Учёт стада, склад, кадры. Получает данные из SaaS")
+  Container(x_bi, "Yandex DataLens X", "BI", "Дашборды на tenant-метриках из SaaS")
+  Container(x_finance_edo, "Контур.Диадок (X)", "ЭДО", "Получает счета от SaaS (от Агрохолдинга X — наш клиент тоже использует Диадок)")
+}
+
+' ============================================================
+' === SaaS-платформа (упрощённо, основные точки контакта) ====
+' ============================================================
+
+System_Boundary(saas, "AgroMonitor SaaS — контур тенанта Агрохолдинг-X") {
+
+  Container(api_gw, "API Gateway", "Kong / Envoy", "Tenant-aware routing. JWT с tenant_id=agrohold-x")
+  Container(idp, "Keycloak (multi-realm)", "Realm: agrohold-x", "Federation с Keycloak X через OIDC")
+  Container(svc_sync, "Edge Sync Hub", "Go", "Принимает события и телеметрию с edge-агентов X через mTLS gRPC")
+  Container(self_service, "Self-Service Portal", "React SPA", "Управление аккаунтом, ключами, тарифом")
+  Container(dev_portal, "Developer Portal", "Backstage", "OpenAPI документация для интеграций X")
+
+  Container(domain_services, "Tenant-aware Domain Services", "Go / Python", "Animal/Incident/Feeding/Water/Census/Inventory — все scoped к tenant_id=agrohold-x")
+  Container(svc_notify, "Notification Service", "Go", "Шаблоны X: SMS на дежурных, push на оператора")
+  Container(svc_report, "Reporting Service", "Python", "Per-tenant отчёты, экспорт в ERP X")
+  Container(svc_metering, "Usage Metering", "Go", "Считает потребление X для биллинга")
+  Container(svc_billing, "Billing", "Go", "Формирует счета для X по тарифу 'Pro' (per-farm)")
+  Container(svc_payment, "Payment Gateway Adapter", "Go", "Списания через ЮKassa")
+  Container(svc_invoice, "Invoice & EDO", "Go", "Отправляет СФ/акты в Контур.Диадок X")
+
+  ContainerDb(pg_x, "Schema/DB tenant_agrohold_x", "PostgreSQL", "Только данные Агрохолдинга X. Изоляция по схеме (default для тарифа Pro)")
+  ContainerDb(prom, "Metrics TSDB", "Prometheus + Thanos", "Метрики X с label tenant=agrohold-x")
+}
+
+' ============================================================
+' === Внешние системы (платежи, ЭДО, оповещения) =============
+' ============================================================
+System_Ext(yookassa_sys, "ЮKassa", "Эквайринг РФ")
+System_Ext(diadoc_sys, "Контур.Диадок", "ЭДО (СФ, акты)")
+System_Ext(notify_sys, "SMS / Push / Email / Telegram", "Каналы оповещения")
+
+' ============================================================
+' === Связи: пользователи X через SaaS UI ====================
+' ============================================================
+Rel(x_admin, self_service, "Управление аккаунтом, тарифом, пользователями", "HTTPS, federated SSO")
+Rel(x_operator, api_gw, "Web-портал: инциденты, реестры", "HTTPS")
+Rel(x_duty, api_gw, "Mobile App: алерты", "HTTPS")
+Rel(x_vet, api_gw, "Mobile App: диагнозы", "HTTPS")
+Rel(x_dev, dev_portal, "Документация для интеграций", "HTTPS")
+
+Rel(api_gw, idp, "Token validation", "OIDC")
+Rel(idp, x_keycloak, "Federation: проверка пользователя в IdP X", "OIDC")
+
+Rel(api_gw, domain_services, "tenant-scoped запросы")
+Rel(api_gw, svc_report, "tenant-scoped отчёты")
+Rel(api_gw, svc_billing, "Billing API")
+Rel(api_gw, svc_invoice, "Invoices API")
+
+' ============================================================
+' === Связи: фермы X ↔ SaaS Edge Sync ========================
+' ============================================================
+Rel(x_farm1, svc_sync, "События CV, телеметрия IoT, синхронизация state\nmTLS-сертификат содержит tenant_id=agrohold-x", "mTLS gRPC")
+Rel(x_farm2, svc_sync, "Аналогично", "mTLS gRPC")
+Rel(x_farmN, svc_sync, "Аналогично", "mTLS gRPC")
+Rel(svc_sync, domain_services, "Маршрутизация в нужный bounded context", "Kafka topic tenant_agrohold_x.*")
+
+' ============================================================
+' === Связи: корпоративные интеграции X ↔ SaaS ===============
+' ============================================================
+Rel(x_dev, api_gw, "Production API: чтение карточек животных, выгрузка отчётов\nOAuth2 client_credentials, scope=tenant_agrohold_x", "REST/gRPC, HTTPS")
+Rel(api_gw, x_erp, "Webhook → ERP: новое поголовье, инциденты\n(подписка X на интересующие события)", "HTTPS Webhook")
+Rel(svc_report, x_erp, "Регулярный экспорт сводных KPI", "REST API")
+Rel(prom, x_bi, "Federation: tenant-scoped metrics с фильтром tenant=agrohold-x", "PromQL")
+
+' ============================================================
+' === Связи: данные из SaaS наружу ===========================
+' ============================================================
+Rel(domain_services, pg_x, "Все данные X — только в его схему/БД", "SQL")
+
+' ============================================================
+' === Связи: биллинг и платежи ===============================
+' ============================================================
+Rel(svc_metering, svc_billing, "Usage X: 12 ферм × 2400 устройств × ~5М событий/мес")
+Rel(svc_billing, svc_payment, "Списание по тарифу 'Pro' раз в месяц")
+Rel(svc_payment, yookassa_sys, "Рекуррентное списание с привязанной карты X", "ЮKassa")
+Rel(yookassa_sys, svc_payment, "Webhook: payment.succeeded", "HTTPS")
+Rel(svc_billing, svc_invoice, "Запрос на формирование СФ")
+Rel(svc_invoice, diadoc_sys, "Отправка СФ/актов в адрес X", "Контур.Диадок API")
+Rel(diadoc_sys, x_finance_edo, "Доставка документов в Диадок X", "ЭДО роуминг")
+
+' ============================================================
+' === Связи: оповещения ======================================
+' ============================================================
+Rel(svc_notify, notify_sys, "Алерты для пользователей X")
+Rel(notify_sys, x_operator, "SMS / Push на инциденты")
+Rel(notify_sys, x_duty, "SMS / Push дежурным")
+
+' ============================================================
+' === Подписи ================================================
+' ============================================================
+note right of saas
+  <b>Сценарий онбординга Агрохолдинга X:</b>
+  1. X регистрируется в Self-Service Portal,
+     выбирает тариф 'Pro' (per-farm)
+  2. Tenant Provisioning Service создаёт:
+     • realm 'agrohold-x' в Keycloak
+     • схему 'tenant_agrohold_x' в PostgreSQL
+     • квоты, бакет в S3
+     • выдаёт mTLS-сертификаты для edge-агентов
+  3. X настраивает federation Keycloak X → SaaS realm
+  4. На фермах X разворачивается edge-агент,
+     подключается к Edge Sync Hub
+  5. X добавляет webhook'и и API-ключи через
+     Self-Service для интеграции с ERP/BI
+  6. Биллинг запускается с конца trial-периода
+end note
+
+note bottom of agrox
+  <b>Что меняется на стороне Агрохолдинга X:</b>
+  • Edge-агенты подключаются к SaaS, а не к собственному центру
+  • Federation с корпоративным Keycloak — пользователи входят
+    своими учётками, но в контекст SaaS
+  • ERP/BI получают данные через SaaS API (а не из собственной БД)
+  • Документы (СФ, акты) приходят через ЭДО как от
+    стороннего поставщика услуг
+end note
+
+@enduml

@@ -1,0 +1,184 @@
+@startuml C2_SaaS_MultiRegion
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+title C2 (Deployment view). Multi-region SaaS — Phase 4 / Enterprise tier
+
+' ============================================================
+' === Внешние участники ======================================
+' ============================================================
+Person(client_admin, "Админ тенанта", "Self-service")
+Person(client_users, "Пользователи тенантов", "Operator/Vet/Duty в разных регионах")
+Person(saas_admin, "SaaS-оператор", "Глобальный")
+
+System_Ext(yookassa, "ЮKassa", "Эквайринг РФ (только Россия)")
+System_Ext(edo, "Контур.Диадок", "ЭДО (только Россия)")
+System_Ext(global_dns, "Global DNS / GeoDNS", "Yandex Cloud DNS / Cloudflare\nМаршрутизация клиента в ближайший регион по геолокации")
+
+' ============================================================
+' === SaaS Control Plane (GLOBAL — единственная копия) ======
+' ============================================================
+System_Boundary(global_cp, "Global SaaS Control Plane (single instance, multi-AZ)") {
+  Container(svc_tenant_mgmt, "Tenant Management Service", "Go", "Реестр тенантов, lifecycle. Source of truth для всех регионов")
+  Container(svc_tariff, "Tariff Service", "Go", "Каталог тарифов")
+  Container(svc_subscription, "Subscription Service", "Go", "Подписки, state machine")
+  Container(svc_billing, "Billing Service", "Go", "Ежемесячный расчёт счетов, единый для всех регионов")
+  Container(svc_payment, "Payment Gateway Adapter", "Go", "ЮKassa/СБП/CloudPayments")
+  Container(svc_invoice, "Invoice & EDO", "Go", "Контур.Диадок")
+  Container(svc_provisioning, "Tenant Provisioning Service", "Go + Terraform", "Создаёт ресурсы тенанта в выбранном регионе")
+  Container(svc_metering_global, "Usage Metering Aggregator", "Go", "Агрегирует usage из per-region метеринга в единый Billing Ledger")
+  Container(svc_admin_console, "SaaS Admin Console", "React", "Глобальный UI для SaaS-оператора")
+
+  ContainerDb(pg_saas_global, "SaaS Control DB (global)", "PostgreSQL HA, multi-AZ", "Тенанты, тарифы, подписки, consent management. Master в primary region; read-replica для каждого региона")
+  ContainerDb(pg_billing_ledger, "Billing Ledger DB (global)", "PostgreSQL HA, multi-AZ", "Источник истины для счетов. ACID")
+}
+
+' ============================================================
+' === Region А (primary) — РФ Центральный ====================
+' ============================================================
+System_Boundary(region_a, "Region А — РФ Центральный (primary)") {
+  Container(api_gw_a, "API Gateway (Region А)", "Kong / Envoy", "tenant-aware routing, rate-limit per tenant")
+  Container(idp_a, "Tenant IdP (Region А)", "Keycloak (multi-realm)", "Realms тенантов, привязанных к этому региону")
+  ContainerQueue(eventbus_a, "Event Bus (Region А)", "Kafka cluster", "Local tenant-scoped топики")
+  Container(svc_metering_a, "Usage Metering (Region А)", "Go", "Считает потребление per tenant in this region. Hourly flush в global aggregator")
+  Container(svc_sync_a, "Edge Sync Hub (Region А, N replicas)", "Go", "mTLS-приём от ферм этого региона")
+  Container(svc_l4lb_a, "L4 LB (Region А)", "MetalLB", "Балансировка edge → Sync Hub")
+
+  System_Boundary(domain_a, "Domain Services (Region А)") {
+    Container(svc_animal_a, "Animal & Herd", "Go", "tenant-scoped CRUD")
+    Container(svc_incident_a, "Incident", "Go", "tenant-scoped lifecycle + saga")
+    Container(svc_feeding_a, "Feeding & Watering", "Go", "tenant-scoped commands")
+    Container(svc_vision_a, "Behavior & Vision", "Python", "tenant-scoped + per-region ML")
+    Container(svc_notify_a, "Notification", "Go", "tenant-scoped alerts")
+    Container(svc_webhook_a, "Webhook Dispatcher", "Go", "Доставка webhooks тенантам региона")
+  }
+
+  ContainerDb(pg_tenants_a, "Tenant Domain DB (Region А)", "PostgreSQL HA", "Schema/Database/Instance per tenant согласно тарифу. Только тенанты этого региона")
+  ContainerDb(db_ts_a, "Time-series DB (Region А)", "ClickHouse cluster", "Telemetry per region")
+  ContainerDb(blob_a, "Object Storage (Region А)", "MinIO / Yandex S3", "Видео per tenant в регионе")
+  ContainerDb(idem_a, "Idempotency Store (Region А)", "Redis", "Dedup edge↔center в регионе")
+}
+
+' ============================================================
+' === Region Б (secondary / DR) — РФ Северо-Запад ============
+' ============================================================
+System_Boundary(region_b, "Region Б — РФ Северо-Запад (secondary / DR)") {
+  Container(api_gw_b, "API Gateway (Region Б)", "Kong / Envoy", "")
+  Container(idp_b, "Tenant IdP (Region Б)", "Keycloak (multi-realm)", "Realms локальных тенантов + standby для Region А")
+  ContainerQueue(eventbus_b, "Event Bus (Region Б)", "Kafka cluster", "")
+  Container(svc_metering_b, "Usage Metering (Region Б)", "Go", "")
+  Container(svc_sync_b, "Edge Sync Hub (Region Б, N replicas)", "Go", "mTLS-приём от ферм Region Б")
+  Container(svc_l4lb_b, "L4 LB (Region Б)", "MetalLB", "")
+
+  System_Boundary(domain_b, "Domain Services (Region Б)") {
+    Container(svc_animal_b, "Animal & Herd", "Go", "")
+    Container(svc_incident_b, "Incident", "Go", "")
+    Container(svc_feeding_b, "Feeding & Watering", "Go", "")
+    Container(svc_vision_b, "Behavior & Vision", "Python", "")
+    Container(svc_notify_b, "Notification", "Go", "")
+    Container(svc_webhook_b, "Webhook Dispatcher", "Go", "")
+  }
+
+  ContainerDb(pg_tenants_b, "Tenant Domain DB (Region Б)", "PostgreSQL HA", "")
+  ContainerDb(db_ts_b, "Time-series DB (Region Б)", "ClickHouse cluster", "")
+  ContainerDb(blob_b, "Object Storage (Region Б)", "MinIO / Yandex S3", "")
+  ContainerDb(idem_b, "Idempotency Store (Region Б)", "Redis", "")
+}
+
+' ============================================================
+' === Cross-region replication ===============================
+' ============================================================
+
+' Global Control Plane → per-region (read replicas)
+Rel(pg_saas_global, idp_a, "Synchronize tenant state, realms (одно направление)", "Logical replication / Keycloak federation")
+Rel(pg_saas_global, idp_b, "Synchronize tenant state, realms", "Logical replication")
+
+' Per-region metering → global aggregator (eventual)
+Rel(svc_metering_a, svc_metering_global, "Hourly flush (eventual consistency, ≤ 5 мин)", "REST")
+Rel(svc_metering_b, svc_metering_global, "Hourly flush", "REST")
+Rel(svc_metering_global, pg_billing_ledger, "INSERT closed aggregates", "SQL")
+
+' Object storage replication (для видео)
+Rel(blob_a, blob_b, "Async replication (DR + cross-region SaaS-оператор)", "S3 replication, eventual ≤ 15 мин")
+
+' DR replication для критичных данных (PG WAL streaming)
+Rel(pg_tenants_a, pg_tenants_b, "WAL streaming (async, для DR)", "Postgres logical replication")
+
+' ============================================================
+' === User routing через GeoDNS ==============================
+' ============================================================
+Rel(client_admin, global_dns, "DNS resolve", "DNS")
+Rel(client_users, global_dns, "DNS resolve", "DNS")
+Rel(global_dns, api_gw_a, "Если тенант в Region А", "GeoDNS resolution")
+Rel(global_dns, api_gw_b, "Если тенант в Region Б", "GeoDNS resolution")
+
+Rel(client_admin, svc_admin_console, "SaaS Admin", "HTTPS")
+Rel(saas_admin, svc_admin_console, "Глобальное управление", "HTTPS")
+
+' Admin console → Global Control Plane
+Rel(svc_admin_console, svc_tenant_mgmt, "")
+Rel(svc_admin_console, svc_tariff, "")
+Rel(svc_admin_console, svc_subscription, "")
+
+' Provisioning routes to selected region
+Rel(svc_provisioning, idp_a, "Создаёт realm если регион = А", "Keycloak Admin API")
+Rel(svc_provisioning, idp_b, "Создаёт realm если регион = Б", "Keycloak Admin API")
+Rel(svc_provisioning, pg_tenants_a, "Создаёт schema/DB", "SQL")
+Rel(svc_provisioning, pg_tenants_b, "Создаёт schema/DB", "SQL")
+
+' Billing → Payment (только в primary region; платежи единые для всех тенантов)
+Rel(svc_billing, svc_payment, "Charges")
+Rel(svc_payment, yookassa, "Только РФ-провайдеры", "ЮKassa REST")
+Rel(svc_invoice, edo, "ЭДО", "Контур.Диадок")
+
+' ============================================================
+note right of global_cp
+  <b>Global Control Plane:</b>
+  • Единая копия для всех регионов
+  • Source of truth: тенанты, тарифы,
+    подписки, биллинг (счета — единые)
+  • Multi-AZ внутри primary region (РФ Центральный)
+  • Standby в DR-region — для fail-over
+  • Биллинг — только в primary region
+    (требования ФЗ-152: платежи на территории РФ)
+
+  <b>Почему не per-region?</b>
+  • Тенант имеет один аккаунт и один счёт
+    независимо от того, в скольких регионах
+    у него фермы
+  • Биллинг должен видеть единое usage
+    по всем регионам тенанта
+end note
+
+note left of region_a
+  <b>Per-region компоненты:</b>
+  • Domain Services развёрнуты в каждом регионе
+  • Edge Sync Hub в регионе принимает фермы
+    того же региона (минимизация latency)
+  • Time-series DB локальная (RPS высокий,
+    кросс-регион невыгоден)
+  • Idempotency Store локальный
+    (дедупликация — short window, локальная)
+  • Cross-region replication только для DR
+    и aggregated metering
+
+  <b>Tenant pinning:</b>
+  • Тенант выбирает регион при онбординге
+  • Запрос tenant'а всегда идёт в его регион
+    через GeoDNS routing tenant_id → region
+  • Миграция между регионами — отдельный
+    процесс (logical replication + cutover)
+end note
+
+note bottom of region_b
+  <b>DR-стратегия:</b>
+  • RPO ≤ 15 минут (async WAL streaming для PG)
+  • RTO ≤ 60 минут (manual failover при потере
+    primary region; автоматизация — фаза 5)
+  • Object storage реплицируется async ≤ 15 мин
+  • Edge-агенты переключаются на Region Б
+    через DNS update (TTL 60s)
+end note
+
+@enduml

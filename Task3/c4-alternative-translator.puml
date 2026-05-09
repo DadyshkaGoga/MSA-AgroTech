@@ -1,0 +1,214 @@
+@startuml C4_Alternative_SchemaTranslator
+title C4. Диаграмма кода — Schema Translator (Go, Вариант 2: Buy, anti-corruption layer)
+
+skinparam classAttributeIconSize 0
+skinparam linetype ortho
+skinparam backgroundColor #FAFAFA
+skinparam class {
+  BackgroundColor #FFFFFF
+  BorderColor #1A7F37
+  ArrowColor #1A7F37
+}
+
+' ============================================================
+' === Provider-side DTOs (входящая модель) ===================
+' ============================================================
+package "infra.provider (cloud IoT model)" <<Frame>> {
+  class ProviderEvent <<DTO>> {
+    + messageID: string
+    + topic: string
+    + deviceID: string
+    + payload: json.RawMessage
+    + receivedAt: time.Time
+    + providerMetadata: map[string]string
+  }
+
+  enum ProviderEventType {
+    DEVICE_TELEMETRY
+    DEVICE_STATUS
+    EDGE_INFERENCE_RESULT
+    DEVICE_CONNECTED
+    DEVICE_DISCONNECTED
+    OTA_STATUS
+  }
+}
+
+' ============================================================
+' === Domain-side (наша модель доменных событий) =============
+' ============================================================
+package "domain.events" <<Frame>> {
+  interface DomainEvent {
+    + EventID(): UUID
+    + AggregateID(): string
+    + EventType(): string
+    + OccurredAt(): time.Time
+    + SchemaVersion(): int
+    + Payload(): map[string]any
+  }
+
+  class VisionDetectionEvent {
+    + farmID, cameraID, detectionType
+    + confidence: float64
+    + bboxes: []BoundingBox
+    + snapshotURI: string
+  }
+
+  class IoTTelemetryEvent {
+    + farmID, deviceID, metricName
+    + value: float64
+    + unit: string
+  }
+
+  class DeviceStatusEvent {
+    + farmID, deviceID, status
+    + reason: *string
+  }
+
+  VisionDetectionEvent ..|> DomainEvent
+  IoTTelemetryEvent ..|> DomainEvent
+  DeviceStatusEvent ..|> DomainEvent
+}
+
+' ============================================================
+' === Translation core (Strategy pattern) ====================
+' ============================================================
+package "translator.core" <<Frame>> {
+  interface EventTranslator <<Strategy>> {
+    + Supports(t ProviderEventType): bool
+    + Translate(ctx, ProviderEvent): ([]DomainEvent, error)
+  }
+
+  class TranslatorRegistry {
+    - byType: map[ProviderEventType]EventTranslator
+    --
+    + Register(t ProviderEventType, tr EventTranslator)
+    + Resolve(t ProviderEventType): (EventTranslator, error)
+  }
+
+  class TranslationException <<Error>> {
+    + Code: ErrorCode
+    + ProviderType: ProviderEventType
+    + Cause: error
+    + Diagnostics: map[string]any
+  }
+
+  enum ErrorCode {
+    UNKNOWN_TYPE
+    SCHEMA_MISMATCH
+    FIELD_MISSING
+    INVALID_PAYLOAD
+  }
+}
+
+' ============================================================
+' === Concrete translators ===================================
+' ============================================================
+package "translator.impl" <<Frame>> {
+  class VisionDetectionTranslator {
+    - mapper: FieldMapper
+    - schemas: SchemaRegistry
+    --
+    + Supports(t): bool
+    + Translate(ctx, ProviderEvent): ([]DomainEvent, error)
+    - extractBoundingBoxes(payload): []BoundingBox
+    - resolveDetectionType(raw string): DetectionType
+  }
+
+  class IoTTelemetryTranslator {
+    - mapper: FieldMapper
+    --
+    + Supports(t): bool
+    + Translate(ctx, ProviderEvent): ([]DomainEvent, error)
+    - normalizeUnits(metric, value): (float64, string)
+  }
+
+  class DeviceStatusTranslator {
+    + Supports(t): bool
+    + Translate(ctx, ProviderEvent): ([]DomainEvent, error)
+  }
+
+  VisionDetectionTranslator ..|> EventTranslator
+  IoTTelemetryTranslator ..|> EventTranslator
+  DeviceStatusTranslator ..|> EventTranslator
+}
+
+' ============================================================
+' === Utilities ==============================================
+' ============================================================
+package "translator.util" <<Frame>> {
+  class FieldMapper {
+    - rules: []MappingRule
+    --
+    + Map(payload json.RawMessage, target any): error
+    + Extract(payload json.RawMessage, path string): (any, error)
+  }
+
+  class MappingRule <<Value Object>> {
+    + sourcePath: string
+    + targetField: string
+    + transform: TransformFunc
+    + required: bool
+  }
+
+  class SchemaRegistry {
+    - cache: lru.Cache
+    - source: SchemaStorage
+    --
+    + GetSchema(eventType string, version int): (*JSONSchema, error)
+    + Validate(event DomainEvent): error
+  }
+
+  interface SchemaStorage <<Port>> {
+    + LoadSchema(eventType string, version int): (*JSONSchema, error)
+  }
+
+  class S3SchemaStorage {
+    - client: S3Client
+    - bucket: string
+    --
+    + LoadSchema(eventType string, version int): (*JSONSchema, error)
+  }
+
+  S3SchemaStorage ..|> SchemaStorage
+  SchemaRegistry --> SchemaStorage
+}
+
+' ============================================================
+' === Связи (use / composition) ==============================
+' ============================================================
+
+TranslatorRegistry o-- EventTranslator : holds
+EventTranslator ..> ProviderEvent : reads
+EventTranslator ..> DomainEvent : produces
+EventTranslator ..> TranslationException : throws
+
+VisionDetectionTranslator --> FieldMapper
+VisionDetectionTranslator --> SchemaRegistry
+IoTTelemetryTranslator --> FieldMapper
+
+FieldMapper "1" *-- "many" MappingRule : rules
+ProviderEvent --> ProviderEventType : (по topic/header)
+
+TranslationException --> ErrorCode
+
+note bottom of TranslatorRegistry
+  <b>Расширение под новый тип события провайдера:</b>
+  1. Реализовать EventTranslator (Translate, Supports)
+  2. Зарегистрировать через Registry.Register(...)
+  3. Никаких изменений в core / domain — соответствует NFR-04
+end note
+
+note right of FieldMapper
+  Конфигурация MappingRule загружается из YAML/JSON,
+  переопределяется без редеплоя для quick-fix
+  при изменениях контракта провайдера.
+end note
+
+note right of SchemaRegistry
+  Validate() вызывается на выходе translator-а перед
+  публикацией в RabbitMQ — гарантия, что в шину
+  попадают только события, соответствующие
+  опубликованным контрактам.
+end note
+
+@enduml

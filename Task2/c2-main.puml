@@ -1,0 +1,223 @@
+@startuml C2_Main_PigFarm_Build
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+title C2. Контейнерная диаграмма — Платформа мониторинга свиноферм (Вариант 1: Build, своя гибридная платформа)
+
+' ============================================================
+' === Пользователи и внешние системы =========================
+' ============================================================
+
+Person(operator, "Оператор мониторинга", "Веб-портал в центральном офисе")
+Person(duty, "Дежурный смены", "Мобильное приложение / локальный UI на ферме")
+Person(vet, "Ветеринар", "Мобильное приложение")
+Person(ops, "IoT-инженер", "Регистрация камер и устройств")
+Person(admin, "Администратор", "Управление ролями")
+Person_Ext(integrator, "Внешние интеграторы", "Используют публичный API")
+
+System_Ext(cameras, "IP-камеры", "Hikvision / Axis / Dahua\nRTSP, ONVIF")
+System_Ext(iot, "IoT-устройства фермы", "Кормушки, поилки, фильтры воды, весы\nMQTT, Modbus, OPC UA")
+System_Ext(corp_sso, "Корпоративный SSO", "OIDC federation (опционально)")
+System_Ext(sms_gw, "SMS-шлюз", "HTTP API оператора связи")
+System_Ext(push_gw, "Push-сервис", "FCM / APNs")
+System_Ext(email_gw, "SMTP / транзакционный email", "SendGrid / собственный SMTP")
+System_Ext(bi_ext, "Внешние BI / Grafana", "Подписка на метрики")
+System_Ext(erp_ext, "ERP / учёт стада клиента", "Корпоративные системы")
+System_Ext(backup_link, "Backup Connectivity", "GSM/LTE-модем, спутниковый канал (Iridium/Starlink) — резерв при нестабильном WiFi на ферме (R-01)")
+
+' ============================================================
+' === Центр (Cloud / on-prem datacenter, multi-AZ HA) ========
+' ============================================================
+
+System_Boundary(center, "Центр (multi-AZ HA, Kubernetes)") {
+
+  ' --- Presentation / API edge ---
+  Container(web_portal, "Веб-портал", "React + TypeScript, SPA", "Оператор, инженер, администратор. Управление инцидентами, реестр животных, отчёты")
+  Container(mobile_app, "Мобильное приложение", "Flutter / React Native", "Дежурный, ветеринар. Алерты, карточки животных, локальные команды")
+  Container(api_gw, "API Gateway", "Kong / Envoy", "Ingress, rate-limit, mTLS, JWT-валидация, маршрутизация")
+
+  ' --- IAM ---
+  Container(idp, "Identity Provider", "Keycloak", "OIDC / OAuth2 / SAML, RBAC, federation с корпоративным SSO")
+
+  ' --- Eventing / Integration ---
+  ContainerQueue(eventbus, "Event Bus", "Apache Kafka (cluster, 3+ brokers, KRaft)", "Шина доменных событий. Партиционирование по farm_id. Топики: incidents, telemetry, commands, audit. Retention 7d hot + 30d S3 sink")
+  Container(schema_reg, "Schema Registry", "Apicurio / Confluent Schema Registry", "Реестр Avro/Protobuf схем для Kafka. BACKWARD-совместимость. Producers/consumers валидируют схему перед публикацией")
+
+  ' --- Доменные микросервисы (Bounded Contexts) ---
+  System_Boundary(domain_svc, "Доменные сервисы (database-per-service)") {
+    Container(svc_animal, "Animal & Herd Service", "Go", "Карточки животных, генеалогия, перемещения между фермами/загонами")
+    Container(svc_vision, "Behavior & Vision Service", "Python", "Конфигурация CV-моделей, обработка событий детекции, классификация")
+    Container(svc_incident, "Incident Service", "Go", "Жизненный цикл инцидентов, политики алертов, эскалации, SLA-таймеры")
+    Container(svc_feeding, "Feeding & Watering Service", "Go", "Регламенты кормления и поения, формирование IoT-команд, журнал исполнения")
+    Container(svc_water, "Water Treatment Service", "Go", "Мониторинг систем фильтрации воды, пороговые алерты")
+    Container(svc_census, "Livestock Census Service", "Go", "Пересчёт поголовья, сверка с учётными данными ERP")
+    Container(svc_inventory, "Inventory & Demand Service", "Python", "Учёт запасов кормов, прогнозирование расхода (ML)")
+  }
+
+  ' --- Поддерживающие сервисы ---
+  System_Boundary(support_svc, "Поддерживающие сервисы") {
+    Container(svc_notify, "Notification Service", "Go", "Шаблоны и каналы оповещений, маршрутизация по типу события и роли. Dedup через Idempotency Store")
+    Container(svc_device, "Device Mgmt & Provisioning", "Go", "Реестр камер/IoT/edge-агентов, выпуск сертификатов, OTA-сборки")
+    Container(svc_sync, "Edge Sync Hub (N replicas)", "Go, развёрнут в Deployment N=2..M за L4 LB", "Двусторонняя синхронизация центр↔edge через mTLS-gRPC. Stateless: дедупликация в Idempotency Store, ordering по event_time. Sticky-routing по farm_id (consistent hashing) для прогрева кэша")
+    Container(svc_l4lb, "L4 Load Balancer", "MetalLB / NLB / HAProxy", "Балансировка mTLS-соединений edge-агентов на реплики Edge Sync Hub. Health-checks. Failover")
+    Container(svc_report, "Reporting Service", "Python", "Сводные отчёты, экспорт в BI, расчёт KPI ферм")
+    Container(svc_metrics, "Metrics & Observability", "OpenTelemetry Collector", "Сбор метрик и трейсов из всех сервисов и edge-агентов")
+  }
+
+  ' --- Платформенные сервисы (cross-cutting) ---
+  System_Boundary(platform_svc, "Платформенные сервисы") {
+    Container(svc_secrets, "Secrets Manager", "HashiCorp Vault (HA, Raft)", "Жизненный цикл секретов: mTLS-сертификаты edge-агентов (выпуск/ротация/отзыв), ключи БД, API-ключи внешних систем (ЮKassa, SMS-шлюзов). Auto-unseal через KMS облака")
+    Container(svc_config, "Configuration Service", "Consul / etcd", "Feature flags, env-конфиги доменных сервисов, реестр сервисов (service discovery), маршрутизационные правила")
+  }
+
+  ' --- Хранилища ---
+  System_Boundary(storage, "Хранилища") {
+    ContainerDb(db_pg, "Operational DB", "PostgreSQL 16 + Patroni HA", "Каждый домен — своя схема/инстанс. ACID, OLTP. Outbox-таблица в каждой схеме для at-least-once публикации в Kafka")
+    ContainerDb(db_ts, "Time-series DB", "ClickHouse cluster (sharded by farm_id)", "Телеметрия с ферм, события, аналитические запросы. Replicated MergeTree. Шардирование по farm_id, при N ферм > 50 — расширение кластера. Retention: 90d hot, 1y cold (S3 tiered)")
+    ContainerDb(blob, "Object Storage", "MinIO (S3-compatible, erasure-coded)", "Видеофрагменты инцидентов, ML-модели, бэкапы, OTA-артефакты")
+    ContainerDb(cache, "Cache / Sessions", "Redis Cluster", "Кэш справочников, session store, rate-limit counters")
+    ContainerDb(idem_store, "Idempotency Store", "Redis Cluster (отдельный от cache)", "Дедупликация сообщений edge↔center и cmd-acks. Ключ: message_id. TTL 24h. Защищает at-least-once → exactly-once-effect для оператора")
+    ContainerDb(prom, "Metrics TSDB", "Prometheus + Thanos", "Долгое хранение метрик, federation, экспозиция для внешних BI")
+  }
+}
+
+' ============================================================
+' === Edge-агент (на каждой ферме) ===========================
+' ============================================================
+
+System_Boundary(edge, "Edge-агент (на каждой ферме, k3s/k8s или docker-compose)") {
+  Container(edge_gw, "Edge Local API", "Caddy / Envoy", "Локальный UI и API для дежурного, аутентификация офлайн")
+  Container(edge_cv, "CV Inference Engine", "NVIDIA Triton / ONNX Runtime + GPU/NPU", "Real-time инференс моделей: драки, задавливание, состояния, поголовье")
+  Container(edge_camera, "Camera Adapters", "Go", "RTSP/ONVIF клиенты. Адаптер-паттерн под производителей")
+  Container(edge_iot, "IoT Adapters", "Go", "MQTT, Modbus TCP, OPC UA. Двусторонняя связь с устройствами")
+  ContainerQueue(edge_mqtt, "Local MQTT Broker", "EMQX / Mosquitto", "Локальная шина устройств. Bridge в Kafka центра")
+  Container(edge_sync, "Edge Sync Agent", "Go", "Буферизация и асинхронная отправка в Edge Sync Hub. Retry, бэкофф, восстановление после офлайна")
+  Container(edge_notify, "Local Notifier", "Go", "Локальные оповещения: GSM/SMS-модем, GPIO-реле, звуковая сигнализация")
+  ContainerDb(edge_store, "Local Operational Store", "SQLite / embedded Postgres", "Локальное состояние: инциденты, журнал команд, очередь синхронизации")
+  ContainerDb(edge_buffer, "Local Time-series Buffer", "DuckDB / Parquet on-disk", "Буфер телеметрии и видеофрагментов до отправки в центр")
+}
+
+' ============================================================
+' === Связи: пользователи ====================================
+' ============================================================
+Rel(operator, web_portal, "Использует", "HTTPS")
+Rel(admin, web_portal, "Управляет ролями", "HTTPS")
+Rel(ops, web_portal, "Регистрирует устройства", "HTTPS")
+Rel(duty, mobile_app, "Получает алерты, отдаёт команды", "HTTPS")
+Rel(duty, edge_gw, "Локальный UI при отсутствии связи", "HTTPS (LAN)")
+Rel(vet, mobile_app, "Карточки животных, диагнозы", "HTTPS")
+Rel(integrator, api_gw, "Публичный API", "REST/gRPC, HTTPS")
+
+' === Web/Mobile → API Gateway → IAM/сервисы ===
+Rel(web_portal, api_gw, "API-вызовы", "HTTPS, JWT")
+Rel(mobile_app, api_gw, "API-вызовы", "HTTPS, JWT")
+Rel(api_gw, idp, "Валидация токенов, OIDC", "HTTPS")
+Rel(idp, corp_sso, "Federation (опционально)", "OIDC")
+
+' === API Gateway → доменные сервисы ===
+Rel(api_gw, svc_animal, "REST/gRPC")
+Rel(api_gw, svc_incident, "REST/gRPC")
+Rel(api_gw, svc_feeding, "REST/gRPC")
+Rel(api_gw, svc_water, "REST/gRPC")
+Rel(api_gw, svc_census, "REST/gRPC")
+Rel(api_gw, svc_inventory, "REST/gRPC")
+Rel(api_gw, svc_vision, "REST/gRPC")
+Rel(api_gw, svc_device, "REST/gRPC")
+Rel(api_gw, svc_report, "REST/gRPC")
+
+' === Доменные сервисы ↔ хранилища ===
+Rel(svc_animal, db_pg, "CRUD", "SQL")
+Rel(svc_incident, db_pg, "CRUD", "SQL")
+Rel(svc_feeding, db_pg, "CRUD", "SQL")
+Rel(svc_water, db_pg, "CRUD", "SQL")
+Rel(svc_census, db_pg, "CRUD", "SQL")
+Rel(svc_inventory, db_pg, "CRUD + ML features", "SQL")
+Rel(svc_vision, db_pg, "Метаданные моделей и событий", "SQL")
+Rel(svc_vision, blob, "Хранение моделей и видеофрагментов", "S3")
+Rel(svc_report, db_ts, "Аналитические запросы", "SQL/HTTP")
+Rel(svc_device, db_pg, "Реестр устройств", "SQL")
+Rel(svc_device, blob, "OTA-артефакты", "S3")
+
+' === Eventing (Kafka) ===
+Rel(svc_sync, eventbus, "Публикует события с edge", "Kafka")
+Rel(eventbus, svc_incident, "Подписка на детекции и аномалии", "Kafka")
+Rel(eventbus, svc_animal, "Подписка на счётные события", "Kafka")
+Rel(eventbus, svc_inventory, "Подписка на расход кормов", "Kafka")
+Rel(eventbus, svc_water, "Подписка на телеметрию воды", "Kafka")
+Rel(eventbus, svc_census, "Подписка на пересчёты", "Kafka")
+Rel(svc_incident, eventbus, "Публикует события для оповещения", "Kafka")
+Rel(svc_feeding, eventbus, "Публикует команды кормления", "Kafka")
+Rel(eventbus, svc_sync, "Команды для отправки на edge", "Kafka")
+Rel(eventbus, db_ts, "Sink: телеметрия и события", "Kafka Connect")
+
+' === Notification ===
+Rel(eventbus, svc_notify, "Подписка на алерты", "Kafka")
+Rel(svc_notify, sms_gw, "Отправка SMS", "HTTPS")
+Rel(svc_notify, push_gw, "Отправка push", "HTTPS")
+Rel(svc_notify, email_gw, "Отправка email", "SMTP")
+
+' === Edge Sync Hub ↔ Edge Sync Agent (через L4 LB) ===
+Rel(edge_sync, svc_l4lb, "Подключение mTLS-сессии (LTE/WiFi/Sat fallback)", "TCP")
+Rel(svc_l4lb, svc_sync, "Балансировка с consistent hashing по farm_id", "gRPC over mTLS")
+Rel(svc_sync, edge_sync, "Команды для edge (отправка)", "gRPC over mTLS, at-least-once")
+Rel(edge_sync, backup_link, "Резервный канал связи при отказе WiFi", "GSM/LTE/Sat")
+
+' === Idempotency / Schema / Secrets / Config wiring ===
+Rel(svc_sync, idem_store, "Дедупликация по message_id", "Redis")
+Rel(svc_notify, idem_store, "Дедупликация уведомлений", "Redis")
+Rel(eventbus, schema_reg, "Валидация схем producer/consumer", "HTTP")
+Rel(svc_incident, schema_reg, "Регистрация/проверка схем доменных событий", "HTTP")
+Rel(svc_vision, schema_reg, "Регистрация схем CV-событий", "HTTP")
+Rel(svc_sync, svc_secrets, "Получение/ротация mTLS-сертификатов edge", "HTTPS, AppRole")
+Rel(svc_device, svc_secrets, "Выпуск сертификатов при провижининге", "HTTPS, PKI engine")
+Rel(svc_notify, svc_secrets, "API-ключи SMS/Push/Email шлюзов", "HTTPS")
+Rel(api_gw, svc_secrets, "TLS-сертификаты, JWT-secrets", "HTTPS")
+Rel(svc_animal, svc_config, "Feature flags, env-конфиг", "HTTP")
+Rel(svc_incident, svc_config, "Feature flags, SLA-пороги", "HTTP")
+Rel(svc_feeding, svc_config, "Feature flags, регламенты по умолчанию", "HTTP")
+
+' === Observability ===
+Rel(svc_metrics, prom, "Запись метрик", "OTLP / Prometheus remote_write")
+Rel(prom, bi_ext, "Federation / экспозиция", "PromQL / HTTP")
+Rel(svc_report, erp_ext, "Сводные данные", "REST API")
+
+' === Cache ===
+Rel(api_gw, cache, "Rate-limit, session", "Redis protocol")
+Rel(svc_animal, cache, "Кэш справочников", "Redis protocol")
+
+' ============================================================
+' === Edge connections =======================================
+' ============================================================
+Rel(cameras, edge_camera, "Видеопоток", "RTSP/ONVIF")
+Rel(iot, edge_iot, "Телеметрия и команды", "MQTT/Modbus/OPC UA")
+Rel(edge_camera, edge_cv, "Кадры на инференс", "gRPC / shared mem")
+Rel(edge_cv, edge_mqtt, "События детекции", "MQTT publish")
+Rel(edge_iot, edge_mqtt, "Телеметрия устройств", "MQTT publish")
+Rel(edge_mqtt, edge_sync, "Подписка на все локальные события", "MQTT")
+Rel(edge_mqtt, edge_notify, "Подписка на critical-алерты", "MQTT")
+Rel(edge_notify, sms_gw, "Локальная отправка (GSM-модем напрямую)", "AT-команды")
+Rel(edge_sync, edge_store, "Чтение/запись очереди синхронизации", "SQL")
+Rel(edge_sync, edge_buffer, "Буферизация телеметрии", "SQL")
+Rel(edge_gw, edge_store, "Локальный UI читает состояние", "SQL")
+Rel(edge_gw, edge_mqtt, "Команды на устройства", "MQTT")
+Rel(edge_cv, blob, "Загрузка ML-моделей при старте", "S3 (отложенно)")
+
+' ============================================================
+' === Подпись особенностей варианта ==========================
+' ============================================================
+note right of center
+  <b>Вариант 1 — Build (своя платформа):</b>
+  • Edge-стек полностью свой (Triton, EMQX, SQLite/Postgres)
+  • Kafka cluster + Schema Registry в центре (масштаб 100+ ферм)
+  • PostgreSQL по сервису + outbox-pattern → Kafka
+  • ClickHouse шардируется по farm_id
+  • Edge Sync Hub: N реплик за L4 LB, stateless, dedup в Redis
+  • Vault — выпуск/ротация mTLS edge-агентов
+  • Idempotency Store (Redis) — at-least-once → effective exactly-once
+  • Backup-канал (GSM/LTE/Sat) для R-01
+  • Полный контроль над ML-моделями и адаптерами
+  • Отказоустойчивость edge не зависит от центра (R-01)
+end note
+
+@enduml

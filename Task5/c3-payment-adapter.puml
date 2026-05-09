@@ -1,0 +1,150 @@
+@startuml C3_Payment_Gateway_Adapter
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Component.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+title C3. Компонентная диаграмма — Payment Gateway Adapter (SaaS Control Plane)
+
+' ============================================================
+' === Соседние контейнеры (контекст из C2) ===================
+' ============================================================
+Container_Ext(svc_billing, "Billing Service", "Go", "Инициирует charges, передаёт invoice")
+Container_Ext(svc_subscription, "Subscription Service", "Go", "Обновляет статус подписки на основе результата платежа")
+Container_Ext(svc_secrets, "Secrets Manager", "HashiCorp Vault", "API-ключи провайдеров, webhook secrets")
+ContainerDb_Ext(idem_store, "Idempotency Store", "Redis", "Дедупликация webhook callbacks")
+ContainerDb_Ext(pg_saas, "SaaS Control DB", "PostgreSQL", "Транзакции платежей, токены карт (только references)")
+ContainerQueue_Ext(eventbus, "Event Bus", "Kafka", "payment.succeeded, payment.failed события")
+
+System_Ext(yookassa, "ЮKassa", "Эквайринг РФ (карты Visa/Mir, СБП, Apple/Google Pay alts)")
+System_Ext(sbp, "СБП (через банк-эквайер)", "B2B-переводы, низкие комиссии")
+System_Ext(cloudpayments, "CloudPayments", "Резервный эквайринг РФ")
+
+' ============================================================
+' === Payment Gateway Adapter — компоненты ===================
+' ============================================================
+Container_Boundary(payment_svc, "Payment Gateway Adapter") {
+
+  ' --- Public API (вход от Billing Service) ---
+  Component(comp_charge_api, "Charge API", "Go HTTP/gRPC handler", "POST /v1/payments/charge — инициировать платёж по invoice")
+  Component(comp_refund_api, "Refund API", "Go HTTP handler", "POST /v1/payments/{id}/refund — возврат средств")
+  Component(comp_recurring_api, "Recurring API", "Go HTTP handler", "POST /v1/payments/recurring — настройка авто-списания")
+
+  ' --- UseCases ---
+  Component(comp_charge_uc, "Charge UseCase", "Go", "Оркестрация: выбор стратегии → call provider → fixate transaction → emit event")
+  Component(comp_recurring_uc, "Recurring UseCase", "Go", "Сохранение payment method для будущих списаний (tokenization)")
+
+  ' --- Strategy core ---
+  Component(comp_strategy_iface, "PaymentStrategy interface", "Go interface", "Charge(amount, currency, metadata) → TxResult; Refund(tx_id) → RefundResult; Tokenize(method) → Token")
+  Component(comp_yookassa_strategy, "YukassaStrategy", "Go (yookassa-sdk)", "Реализация для ЮKassa REST API: payments/, refunds/, payment_methods/")
+  Component(comp_sbp_strategy, "SbpStrategy", "Go (банк-эквайер API)", "Реализация для СБП через банк (B2B-канал)")
+  Component(comp_cloudpayments_strategy, "CloudPaymentsStrategy", "Go (cloudpayments-sdk)", "Реализация для CloudPayments REST API")
+
+  ' --- Failover & routing ---
+  Component(comp_failover_router, "Failover Router", "Go", "При недоступности primary провайдера (HTTP 5xx, timeout > 30s, или circuit breaker open) → fallback на CloudPayments. Hardcoded order: ЮKassa → CloudPayments. СБП — только при явном указании из Billing Service")
+  Component(comp_circuit_breaker, "Circuit Breaker", "sony/gobreaker", "Per-provider breaker. Open после 5 consecutive failures, half-open через 60s")
+
+  ' --- Webhook receivers ---
+  Component(comp_webhook_yookassa, "Yukassa Webhook Receiver", "Go HTTP", "POST /webhooks/yookassa — события provider'а (payment.succeeded, refund.succeeded, etc.)")
+  Component(comp_webhook_cloudpayments, "CloudPayments Webhook Receiver", "Go HTTP", "POST /webhooks/cloudpayments — события CloudPayments")
+  Component(comp_signature_verifier, "Signature Verifier", "Go", "HMAC-SHA256 для ЮKassa (secret из Vault), HMAC-SHA512 для CloudPayments. Constant-time comparison")
+  Component(comp_webhook_processor, "Webhook Processor UseCase", "Go", "Обработка входящего события: dedup → match с TxRecord → update status → emit domain event")
+
+  ' --- Adapters: output ---
+  Component(comp_tx_repo, "Transaction Repository", "Go + sqlx", "CRUD platform-side transactions: tx_id, provider, provider_tx_id, status, amount, tenant_id, invoice_id, метаданные")
+  Component(comp_token_repo, "Payment Token Repository", "Go + sqlx", "Хранение tokenized payment methods (НЕ raw card data; PCI-DSS compliance)")
+  Component(comp_event_publisher, "Event Publisher", "Go", "Публикация payment.succeeded / failed / refunded в Kafka. Outbox")
+
+  ' --- Cross-cutting ---
+  Component(comp_idempotency, "Idempotency Adapter", "Go + Redis client", "Dedup webhook callbacks по provider_tx_id. TTL 7 дней. Защита от re-delivery от провайдеров")
+  Component(comp_secrets_client, "Secrets Client", "Go + Vault SDK", "Получение API-ключей и webhook secrets с auto-refresh")
+  Component(comp_telemetry, "Telemetry & Tracing", "OpenTelemetry SDK", "Span на каждый charge / webhook; метрики per-provider success rate")
+  Component(comp_retry, "Retry Policy", "Go", "Exponential backoff для transient errors провайдеров. Max 3 attempts. Не ретраится на 4xx")
+}
+
+' ============================================================
+' === Связи ==================================================
+' ============================================================
+
+' --- Входящие вызовы от Billing ---
+Rel(svc_billing, comp_charge_api, "POST /v1/payments/charge", "REST")
+Rel(svc_billing, comp_refund_api, "POST /v1/payments/{id}/refund", "REST")
+Rel(svc_billing, comp_recurring_api, "POST /v1/payments/recurring", "REST")
+
+' --- API → UseCases ---
+Rel(comp_charge_api, comp_charge_uc, "")
+Rel(comp_refund_api, comp_charge_uc, "")
+Rel(comp_recurring_api, comp_recurring_uc, "")
+
+' --- Charge orchestration ---
+Rel(comp_charge_uc, comp_failover_router, "Pick provider")
+Rel(comp_failover_router, comp_circuit_breaker, "Check breaker state")
+Rel(comp_failover_router, comp_strategy_iface, "Call selected strategy")
+Rel(comp_strategy_iface, comp_yookassa_strategy, "primary РФ")
+Rel(comp_strategy_iface, comp_sbp_strategy, "B2B (по флагу)")
+Rel(comp_strategy_iface, comp_cloudpayments_strategy, "fallback")
+Rel(comp_yookassa_strategy, comp_retry, "Wrap calls in retry policy")
+Rel(comp_cloudpayments_strategy, comp_retry, "Wrap calls in retry policy")
+Rel(comp_charge_uc, comp_tx_repo, "Persist Transaction record")
+Rel(comp_charge_uc, comp_event_publisher, "Emit payment events")
+Rel(comp_recurring_uc, comp_token_repo, "Save tokenized method")
+Rel(comp_recurring_uc, comp_strategy_iface, "Tokenize payment method")
+
+' --- External provider calls ---
+Rel(comp_yookassa_strategy, yookassa, "POST /payments, GET /payments/{id}, ...", "ЮKassa REST API")
+Rel(comp_sbp_strategy, sbp, "B2B SBP transfer", "Bank API")
+Rel(comp_cloudpayments_strategy, cloudpayments, "POST /payments/charge, ...", "CloudPayments REST API")
+
+' --- Webhook flow ---
+Rel(yookassa, comp_webhook_yookassa, "Webhook callbacks", "HTTPS POST + HMAC")
+Rel(cloudpayments, comp_webhook_cloudpayments, "Webhook callbacks", "HTTPS POST + HMAC")
+Rel(comp_webhook_yookassa, comp_signature_verifier, "Verify HMAC")
+Rel(comp_webhook_cloudpayments, comp_signature_verifier, "Verify HMAC")
+Rel(comp_signature_verifier, comp_secrets_client, "Get webhook secret")
+Rel(comp_webhook_yookassa, comp_webhook_processor, "")
+Rel(comp_webhook_cloudpayments, comp_webhook_processor, "")
+Rel(comp_webhook_processor, comp_idempotency, "Dedup by provider_tx_id")
+Rel(comp_webhook_processor, comp_tx_repo, "Update transaction status")
+Rel(comp_webhook_processor, comp_event_publisher, "Emit payment events")
+
+' --- Cross-cutting ---
+Rel(comp_yookassa_strategy, comp_secrets_client, "API ключ ЮKassa")
+Rel(comp_cloudpayments_strategy, comp_secrets_client, "API ключ CloudPayments")
+Rel(comp_secrets_client, svc_secrets, "Read secrets, auto-refresh on rotation")
+Rel(comp_idempotency, idem_store, "Dedup keys with TTL 7d", "Redis")
+Rel(comp_tx_repo, pg_saas, "INSERT/UPDATE platform_payments", "SQL")
+Rel(comp_token_repo, pg_saas, "INSERT tokenized methods (PCI-safe)", "SQL")
+Rel(comp_event_publisher, eventbus, "Publish payment.* events", "Kafka")
+
+' --- Updates back to Subscription ---
+Rel(eventbus, svc_subscription, "Subscribes to payment.succeeded/failed (через Kafka, не прямой вызов)", "Kafka")
+
+' ============================================================
+note right of payment_svc
+  <b>Архитектурные принципы:</b>
+  • Strategy pattern — добавление нового провайдера
+    = новая реализация PaymentStrategy +
+    регистрация в Failover Router. Без изменений ядра.
+  • PCI-DSS compliance: НИКОГДА не хранятся raw card data.
+    Только tokenized references на стороне провайдера.
+  • Webhook idempotency через Redis (TTL 7d) —
+    защита от повторных доставок провайдером.
+  • Failover автоматический ЮKassa → CloudPayments,
+    но ТОЛЬКО для одиночных charges. Recurring
+    привязан к одному провайдеру (token не переносим).
+  • Circuit breaker не ретраит на 4xx
+    (бизнес-ошибки, например "недостаточно средств").
+
+  <b>Failure modes:</b>
+  • ЮKassa down >30s → CloudPayments fallback
+  • Webhook без signature → reject + alert
+  • Webhook signature mismatch → reject + alert
+    + audit (потенциальный спуфинг)
+  • Recurring fails → notify тенанта + переход
+    подписки в past_due (через Subscription Service)
+
+  <b>SLA:</b>
+  • Charge end-to-end < 5 секунд (P95)
+  • Webhook processing < 1 секунды (включая dedup)
+end note
+
+@enduml

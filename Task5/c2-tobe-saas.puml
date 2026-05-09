@@ -1,0 +1,272 @@
+@startuml C2_ToBe_SaaS
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+title C2. Контейнерная диаграмма — SaaS-платформа To-Be (финальная)
+
+' ============================================================
+' === Внешние участники ======================================
+' ============================================================
+Person(client_admin, "Админ тенанта", "Self-service")
+Person(client_users, "Пользователи тенанта", "Operator / Duty / Vet")
+Person(client_dev, "Разработчик клиента", "Dev-портал")
+Person(saas_admin, "SaaS-оператор", "Глобальный")
+
+System_Ext(client_farms, "Фермы тенанта", "Edge-агенты с CV, IoT, локальной автономией")
+System_Ext(client_sso, "Корп. SSO клиента", "OIDC / SAML")
+System_Ext(client_erp, "ERP клиента", "1С / SAP")
+System_Ext(client_bi, "BI клиента", "Power BI / Grafana")
+System_Ext(yookassa, "ЮKassa", "Эквайринг РФ")
+System_Ext(sbp, "СБП", "B2B-платежи")
+System_Ext(cloudpayments, "CloudPayments", "Резерв")
+System_Ext(edo, "Контур.Диадок", "ЭДО (СФ, акты)")
+System_Ext(notify_channels, "SMS/Push/Email/TG", "Каналы оповещений")
+
+' ============================================================
+' === SaaS-платформа =========================================
+' ============================================================
+
+System_Boundary(saas, "AgroMonitor SaaS Platform") {
+
+  ' --- Presentation / Edge ---
+  Container(web_portal, "Tenant Web Portal", "React SPA", "Operator/Vet интерфейс. Tenant-scoped")
+  Container(mobile_app, "Mobile App", "Flutter", "Operator/Duty/Vet")
+  Container(self_service, "Self-Service Portal", "React SPA", "Управление аккаунтом, тарифом, пользователями, API-ключами")
+  Container(admin_console, "SaaS Admin Console", "React SPA", "Глобальное управление: тенанты, тарифы, флаги")
+  Container(dev_portal, "Developer Portal", "Backstage / Stoplight Elements", "OpenAPI-документация, SDK, Sandbox, ключи")
+
+  Container(api_gw, "API Gateway", "Kong / Envoy", "tenant-aware routing, JWT, rate-limit per tenant per tariff")
+  Container(idp, "Tenant Identity Provider", "Keycloak (multi-realm)", "Realm на тенанта; federation с корп. SSO клиента; OAuth2 client_credentials для API")
+
+  ' --- Eventing ---
+  ContainerQueue(eventbus, "Event Bus", "Apache Kafka + Schema Registry", "Tenant-scoped топики: tenant_<id>.incidents, tenant_<id>.telemetry. Partitioning по (tenant_id, farm_id)")
+
+  ' --- SaaS Control Plane ---
+  System_Boundary(saas_cp, "SaaS Control Plane (общие сервисы)") {
+    Container(svc_tenant_mgmt, "Tenant Management Service", "Go", "Onboarding/off-boarding, реестр тенантов, статусы (trial/active/suspended)")
+    Container(svc_tariff, "Tariff Service", "Go", "Каталог тарифов: лимиты, цены, биллинг-модели (per-farm, per-device, per-event)")
+    Container(svc_subscription, "Subscription Service", "Go", "Подписки тенантов: state machine (trial→active→past_due→canceled), пролонгация")
+    Container(svc_metering, "Usage Metering Service", "Go", "Подписан на Kafka, считает потребление per tenant per metric: events, devices, GB videos")
+    Container(svc_billing, "Billing Service", "Go", "Формирование счетов: расчёт по метрикам и тарифу, прорейты, скидки, налоги")
+    Container(svc_payment, "Payment Gateway Adapter", "Go", "Adapter pattern: ЮKassa / СБП / CloudPayments. Webhooks приёма платежей, рекуррентные")
+    Container(svc_invoice, "Invoice & EDO Service", "Go", "Формирует счета-фактуры и акты, отправляет в Контур.Диадок (ЭДО). Архивирует")
+    Container(svc_provisioning, "Tenant Provisioning Service", "Go + Terraform", "Создаёт ресурсы тенанта: Keycloak realm, схему/БД, квоты, edge-сертификаты")
+  }
+
+  ' --- Tenant-aware Domain Services (из Task2 + tenant context) ---
+  System_Boundary(domain_svc, "Tenant-aware Domain Services (per Task2)") {
+    Container(svc_animal, "Animal & Herd", "Go", "tenant-scoped CRUD")
+    Container(svc_incident, "Incident", "Go", "tenant-scoped жизненный цикл")
+    Container(svc_feeding, "Feeding & Watering", "Go", "tenant-scoped команды")
+    Container(svc_water, "Water Treatment", "Go", "tenant-scoped")
+    Container(svc_census, "Livestock Census", "Go", "tenant-scoped")
+    Container(svc_inventory, "Inventory & Demand", "Python", "tenant-scoped ML")
+    Container(svc_vision, "Behavior & Vision", "Python", "tenant-scoped + общая ML-pipeline")
+  }
+
+  ' --- Supporting + Edge Sync ---
+  System_Boundary(support_svc, "Supporting Services") {
+    Container(svc_notify, "Notification", "Go", "Per-tenant шаблоны и каналы. Dedup через Idempotency Store")
+    Container(svc_sync, "Edge Sync Hub (N replicas)", "Go, Deployment N=2..M за L4 LB", "Tenant-aware: маршрутизация событий по tenant_id из mTLS-сертификата edge-агента. Stateless, sticky-routing по (tenant_id, farm_id) через consistent hashing")
+    Container(svc_l4lb, "L4 Load Balancer", "MetalLB / NLB", "Балансировка mTLS-сессий edge → Edge Sync Hub. Health-checks, failover")
+    Container(svc_device, "Device Mgmt & Provisioning", "Go", "Реестр устройств per tenant, OTA")
+    Container(svc_report, "Reporting", "Python", "Per-tenant отчёты + Cross-tenant aggregations (для SaaS-оператора)")
+    Container(svc_metrics, "Metrics & Observability", "OTel Collector", "Tenant-aware экспорт метрик")
+    Container(svc_dwh_etl, "DWH ETL", "Python + Airflow", "Перегон обезличенных данных в DWH. Hard-coded правило: tenant с is_internal_tenant=true (АгроТех Х) НЕ попадает в shared zone; consent-checked для остальных")
+    Container(svc_webhook, "Webhook Dispatcher", "Go", "Доставка webhooks тенантам (incident.opened, billing.invoice_issued, ...). HMAC-подписи. Retry с экспоненциальным бэкоффом, DLQ после 5 попыток")
+  }
+
+  ' --- Платформенные сервисы (cross-cutting) ---
+  System_Boundary(platform_svc, "Platform Services") {
+    Container(svc_secrets, "Secrets Manager", "HashiCorp Vault HA", "mTLS-сертификаты edge per tenant, API-ключи внешних провайдеров (ЮKassa, СБП, Диадок), per-tenant webhook secrets, JWT keys. Auto-rotation")
+    Container(svc_config, "Configuration Service", "Consul / etcd", "Feature flags per tenant, env-конфиги, service discovery")
+    Container(svc_schema, "Schema Registry", "Apicurio / Confluent", "Avro/Protobuf схемы для Kafka. BACKWARD-compat enforcement в CI")
+  }
+
+  ' --- Хранилища (multi-tenant) ---
+  System_Boundary(storage, "Multi-tenant Storage Layer") {
+    ContainerDb(pg_tenants, "Tenant Domain DB", "PostgreSQL HA", "Schema-per-tenant (default) для small/medium; Database-per-tenant для VIP; Instance-per-tenant для enterprise. RLS как defense-in-depth. Outbox per schema → Kafka")
+    ContainerDb(pg_saas, "SaaS Control DB", "PostgreSQL", "Тенанты, тарифы, подписки, consent management — общая БД")
+    ContainerDb(pg_billing_ledger, "Billing Ledger DB", "PostgreSQL (отдельный от SaaS Control)", "Иммутабельные часовые агрегаты usage per (tenant_id, metric, hour). Источник истины для счетов. ACID. Hourly flush из ClickHouse")
+    ContainerDb(db_ts, "Time-series DB", "ClickHouse cluster (sharded by tenant_id)", "Telemetry, events; tenant_id как первая колонка PK; партиционирование по tenant_id. Hot path для метеринга и дашбордов. Retention 90d hot + S3 cold")
+    ContainerDb(blob, "Object Storage", "MinIO / managed S3", "Bucket-per-tenant для видеофрагментов; общий bucket для ML-моделей. WORM-bucket для audit-log")
+    ContainerDb(cache, "Cache", "Redis Cluster", "Tenant-scoped namespaces")
+    ContainerDb(idem_store, "Idempotency Store", "Redis Cluster (отдельный от cache)", "Дедупликация edge↔center, webhook callbacks от провайдеров эквайринга, исходящих webhook к тенантам. Ключ: {tenant_id}:{producer_id}:{message_id}. TTL 24h (биллинг — 7d)")
+    ContainerDb(prom, "Metrics TSDB", "Prometheus + Thanos", "Tenant labels, federation для BI клиента")
+    ContainerDb(dwh_per_tenant, "DWH per-tenant raw zone", "ClickHouse cluster (per-tenant DBs)", "Сырые события и телеметрия каждого тенанта. RLS-изолировано. Используется только тенантом")
+    ContainerDb(dwh_shared, "DWH shared anonymized zone", "ClickHouse / Yandex DWH", "Обезличенные агрегаты для общих ML-моделей. Только при opt-in consent; АгроТех Х excluded by hardcoded rule")
+    ContainerDb(audit_log, "Audit Log", "PostgreSQL (append-only) + S3 WORM", "Действия пользователей, изменения tenant_id-scoped ресурсов. RLS. Retention 5 лет (compliance)")
+  }
+}
+
+' ============================================================
+' === Связи ==================================================
+' ============================================================
+
+' --- Пользователи и UI ---
+Rel(client_admin, self_service, "Управление аккаунтом", "HTTPS")
+Rel(client_users, web_portal, "Operator/Vet работа", "HTTPS")
+Rel(client_users, mobile_app, "Mobile work", "HTTPS")
+Rel(client_dev, dev_portal, "Документация API, SDK", "HTTPS")
+Rel(saas_admin, admin_console, "Управление платформой", "HTTPS")
+
+Rel(web_portal, api_gw, "API", "HTTPS, JWT")
+Rel(mobile_app, api_gw, "API", "HTTPS, JWT")
+Rel(self_service, api_gw, "Self-service API", "HTTPS, JWT")
+Rel(admin_console, api_gw, "Admin API", "HTTPS, admin JWT")
+Rel(dev_portal, api_gw, "Sandbox + key management", "HTTPS")
+Rel(client_dev, api_gw, "Production API клиента", "REST/gRPC + OAuth2 client_credentials")
+
+Rel(api_gw, idp, "Token validation, federation", "OIDC")
+Rel(idp, client_sso, "Federation", "OIDC / SAML")
+
+' --- API → SaaS Control Plane ---
+Rel(api_gw, svc_tenant_mgmt, "Tenant CRUD")
+Rel(api_gw, svc_tariff, "Tariff catalog")
+Rel(api_gw, svc_subscription, "Subscription mgmt")
+Rel(api_gw, svc_billing, "Billing details")
+Rel(api_gw, svc_invoice, "Invoices/SF")
+
+' --- API → Domain Services ---
+Rel(api_gw, svc_animal, "tenant-scoped")
+Rel(api_gw, svc_incident, "tenant-scoped")
+Rel(api_gw, svc_feeding, "tenant-scoped")
+Rel(api_gw, svc_water, "tenant-scoped")
+Rel(api_gw, svc_census, "tenant-scoped")
+Rel(api_gw, svc_inventory, "tenant-scoped")
+Rel(api_gw, svc_vision, "tenant-scoped")
+Rel(api_gw, svc_device, "tenant-scoped")
+Rel(api_gw, svc_report, "tenant-scoped")
+
+' --- Provisioning chain ---
+Rel(svc_subscription, svc_provisioning, "Trigger onboarding")
+Rel(svc_provisioning, idp, "Создаёт realm для тенанта", "Keycloak Admin API")
+Rel(svc_provisioning, pg_tenants, "Создаёт schema/db", "SQL")
+Rel(svc_provisioning, pg_saas, "Регистрирует тенанта", "SQL")
+Rel(svc_provisioning, svc_device, "Выдаёт edge-сертификаты", "Internal")
+
+' --- Eventing ---
+Rel(svc_sync, eventbus, "Tenant events from edge", "Kafka (tenant-partitioned)")
+Rel(eventbus, svc_incident, "subscribe", "Kafka")
+Rel(eventbus, svc_animal, "subscribe", "Kafka")
+Rel(eventbus, svc_inventory, "subscribe", "Kafka")
+Rel(eventbus, svc_water, "subscribe", "Kafka")
+Rel(eventbus, svc_metering, "subscribe ALL events для billing", "Kafka")
+Rel(eventbus, svc_dwh_etl, "subscribe для DWH", "Kafka Connect")
+Rel(svc_incident, eventbus, "publish")
+Rel(svc_feeding, eventbus, "publish commands")
+Rel(eventbus, svc_notify, "subscribe alerts")
+Rel(eventbus, svc_sync, "downward commands to edge")
+
+' --- Billing chain ---
+Rel(svc_metering, db_ts, "Hot path: real-time usage events", "ClickHouse insert")
+Rel(svc_billing, svc_subscription, "Get tariff and limits", "REST")
+Rel(svc_billing, svc_payment, "Create payment", "Internal")
+Rel(svc_billing, svc_invoice, "Generate invoice", "Internal")
+Rel(svc_payment, yookassa, "Charge / recurring", "ЮKassa REST API")
+Rel(svc_payment, sbp, "B2B SBP payments", "Bank API")
+Rel(svc_payment, cloudpayments, "Fallback acquiring", "CloudPayments API")
+Rel(yookassa, svc_payment, "Webhook on payment", "HTTPS")
+Rel(svc_invoice, edo, "Send SF/Acts via EDO", "Контур.Диадок API")
+
+' --- Domain ↔ хранилища ---
+Rel(svc_animal, pg_tenants, "tenant-scoped CRUD", "SQL")
+Rel(svc_incident, pg_tenants, "SQL")
+Rel(svc_feeding, pg_tenants, "SQL")
+Rel(svc_water, pg_tenants, "SQL")
+Rel(svc_census, pg_tenants, "SQL")
+Rel(svc_inventory, pg_tenants, "SQL")
+Rel(svc_vision, pg_tenants, "SQL")
+Rel(svc_vision, blob, "ML models per tenant + shared", "S3")
+Rel(svc_report, db_ts, "Аналитика", "SQL/HTTP")
+Rel(svc_device, pg_tenants, "Реестр устройств", "SQL")
+
+' --- SaaS Control Plane ↔ хранилища ---
+Rel(svc_tenant_mgmt, pg_saas, "SQL")
+Rel(svc_tariff, pg_saas, "SQL")
+Rel(svc_subscription, pg_saas, "SQL")
+Rel(svc_billing, pg_saas, "SQL")
+Rel(svc_metering, db_ts, "Aggregated usage (analytics, dashboards)", "SQL")
+Rel(svc_invoice, blob, "Архив SF/актов", "S3")
+
+' --- Notification ---
+Rel(svc_notify, notify_channels, "Send")
+
+' --- Edge ↔ Sync Hub (через L4 LB) ---
+Rel(client_farms, svc_l4lb, "mTLS-сессия (LTE/WiFi)", "TCP")
+Rel(svc_l4lb, svc_sync, "Балансировка с consistent hashing по (tenant_id, farm_id)", "gRPC over mTLS")
+Rel(svc_sync, idem_store, "Дедупликация по message_id", "Redis")
+Rel(svc_notify, idem_store, "Дедуп уведомлений", "Redis")
+Rel(svc_webhook, idem_store, "Дедуп исходящих webhook", "Redis")
+Rel(svc_payment, idem_store, "Дедуп webhook callbacks от ЮKassa/СБП/CloudPayments", "Redis")
+
+' --- Billing ledger (источник истины для счетов) ---
+Rel(svc_metering, pg_billing_ledger, "Hourly flush закрытых агрегатов", "SQL")
+Rel(svc_billing, pg_billing_ledger, "Чтение для формирования счёта (источник истины)", "SQL")
+
+' --- Webhook dispatch ---
+Rel(eventbus, svc_webhook, "subscribe events для отправки тенантам", "Kafka")
+Rel(svc_webhook, client_erp, "Webhook delivery (HMAC-signed)", "HTTPS")
+Rel(svc_webhook, svc_secrets, "Per-tenant webhook secrets", "HTTPS")
+
+' --- Secrets / Schema / Config wiring ---
+Rel(svc_sync, svc_secrets, "mTLS edge сертификаты per tenant", "HTTPS")
+Rel(svc_provisioning, svc_secrets, "Issue tenant secrets at onboarding", "HTTPS")
+Rel(svc_payment, svc_secrets, "API-ключи ЮKassa / СБП / CloudPayments", "HTTPS")
+Rel(svc_invoice, svc_secrets, "API-ключи Контур.Диадок", "HTTPS")
+Rel(api_gw, svc_secrets, "JWT-keys, TLS-certs", "HTTPS")
+Rel(eventbus, svc_schema, "Schema validation", "HTTP")
+Rel(svc_animal, svc_config, "Feature flags per tenant", "HTTP")
+Rel(svc_incident, svc_config, "Feature flags, SLA-пороги per tenant", "HTTP")
+
+' --- DWH (per-tenant + shared) ---
+Rel(svc_dwh_etl, dwh_per_tenant, "Per-tenant raw zone (always)", "Python")
+Rel(svc_dwh_etl, dwh_shared, "Shared zone — только при opt-in + tenant != АгроТех Х", "Python")
+Rel(svc_subscription, pg_saas, "tenant_consents read/write", "SQL")
+
+' --- Audit log ---
+Rel(api_gw, audit_log, "Логирование всех privileged-операций", "Kafka → PG")
+Rel(svc_subscription, audit_log, "Изменения подписок, тарифов", "SQL")
+Rel(svc_provisioning, audit_log, "Onboarding/off-boarding", "SQL")
+
+' --- BI / ERP клиента ---
+Rel(prom, client_bi, "Tenant-scoped metrics federation", "PromQL")
+Rel(svc_report, client_erp, "Sync per tenant", "REST API")
+
+' --- DWH for Data team ---
+Rel(svc_dwh_etl, dwh, "ETL обезличенных данных", "Python")
+
+' --- Observability ---
+Rel(svc_metrics, prom, "OTLP")
+
+note right of saas_cp
+  <b>SaaS Control Plane:</b>
+  • Tenant Mgmt — реестр и lifecycle тенантов
+  • Tariff/Subscription/Metering/Billing —
+    бизнес-модель SaaS (тарифы, подписки, метеринг)
+  • Payment Adapter — Strategy для ЮKassa/СБП/CloudPayments
+  • Invoice/EDO — российская бухгалтерия через
+    Контур.Диадок
+  • Provisioning — создание ресурсов нового тенанта
+end note
+
+note right of storage
+  <b>Гибридная стратегия изоляции:</b>
+  • Schema-per-Tenant — default для small/medium
+  • Database-per-Tenant — для VIP-клиентов
+  • Instance-per-Tenant — для enterprise / on-premise
+
+  <b>DWH двухзонная:</b>
+  • per-tenant raw — изолировано RLS, для самого тенанта
+  • shared anonymized — только opt-in,
+    АгроТех Х excluded by hardcoded rule
+
+  <b>Billing ledger</b> — отдельный transactional PG,
+  источник истины для счетов (не ClickHouse)
+
+  <b>Idempotency Store</b> — отдельный Redis,
+  at-least-once → effective exactly-once
+end note
+
+@enduml
